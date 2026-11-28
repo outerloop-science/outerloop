@@ -69,6 +69,10 @@ def verify_target_image(image: str, sha256: str) -> None:
     """Refuse an unreadable, changed or incompatible target image."""
     if not sha256:
         return
+    if not Path(image).is_file():
+        raise TargetImageError(
+            f"target image {image!r}: expected sha256 {sha256}, actual <not a regular file>"
+        )
     actual = image_digest(image)
     detail = (
         f"target image {image!r}: expected sha256 {sha256}, "
@@ -551,6 +555,7 @@ class DispatchedMeasurer:
             snapshot_sha=m.tree_sha,
             command=m.command,
             image=self.image,
+            image_sha256=self.image_sha256,
             extra_env=m.env(),
             gpus=m.gpus,
             nodes=m.nodes,

@@ -1062,6 +1062,7 @@ def _make_launcher(
                 snapshot_sha=sha,
                 command=launch.command,
                 image=dispatch.image,
+                image_sha256=dispatch.image_sha256,
                 artifacts=launch.artifacts,
                 artifact_max_bytes=MAX_ARTIFACT_BYTES,
                 gpus=gpus,
@@ -5064,10 +5065,16 @@ def live_attempt(
         _exclude_merge_artifacts(workspace)
         contract_text = contract_text_in_tree(workspace)
         contract = load_contract(contract_text, config.target)
+        eval_image_sha256 = ""
         if contract.environment is not None:
-            dispatch = (
-                dispatch or DispatchSettings(LocalCompute(), eval_image, "", "")
-            ).for_contract(contract)
+            if dispatch is not None:
+                dispatch = dispatch.for_contract(contract)
+            else:
+                # inline evals take the image too, without inventing dispatch
+                # settings (which would enable launches and sleeps nothing wakes)
+                verify_target_image(contract.environment.container, contract.environment.sha256)
+                eval_image = contract.environment.container
+                eval_image_sha256 = contract.environment.sha256
         # guidance is read from the SAME base-branch ref the contract tree
         # was checked out from, via git objects only (never the working
         # tree, where a symlink could read outside the repo) — before any
@@ -5331,7 +5338,7 @@ def live_attempt(
                 # a configured image contains LOCAL evals too — the cluster
                 # triple being incomplete must not silently drop the jail
                 image=dispatch.image if dispatch is not None else eval_image,
-                image_sha256=dispatch.image_sha256 if dispatch is not None else "",
+                image_sha256=dispatch.image_sha256 if dispatch is not None else eval_image_sha256,
                 account="",
                 partition="",
                 eval_minutes=int(eval_minutes or 0),

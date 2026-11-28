@@ -90,12 +90,12 @@ Evals and launches use this image. Sessions keep the deployment's image
 because their harness places the author's model credential inside the container.
 Without `environment`, all jobs keep the deployment's image.
 
-Fresh climbs and wakes bind the trusted base contract through
-`DispatchSettings.for_contract`. That method verifies the file's digest using
-`measure.image_digest`, cached by path, size and mtime, before substituting the
-image. Missing files, digest mismatches and extensions incompatible with the
-runtime refuse the run. Eval and launch writers check again before writing a
-job, and never fall back to the agent image.
+When a run starts or resumes, `DispatchSettings.for_contract` checks the image
+declared in the base contract: it must be a regular file whose SHA-256 matches
+the pin and whose extension matches the runtime. Any failure refuses the run,
+never falling back to the agent image. The eval and launch writers check again
+before writing a job, and each job re-hashes the image before its jail starts,
+since the file can change while the job is queued.
 
 Eval jobs record the selected image's digest in `image-sha256`. Both the eval
 result identity and the target-wide baseline identity include the pin, so

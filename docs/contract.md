@@ -103,19 +103,21 @@ environment:
   sha256: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 ```
 
-Replace the example digest with `sha256sum /shared/images/my-target.sif`'s
-output. Both fields are required. Apptainer uses `.sif` images; enroot uses
+Run `sha256sum /shared/images/my-target.sif` and copy only the 64-character
+digest into `sha256`. Both fields are required. Apptainer uses `.sif` images; enroot uses
 `.sqsh` images. The file must exist on the execution host with the declared
-digest, or the run is refused before jobs are written.
+digest, or the run is refused before jobs are written. Each job checks the
+digest again before it starts, so a file replaced while a job waits in the
+queue fails that job instead of running different bytes.
 
 This image covers evals and author launches. Sessions keep the deployment's
 image because the session harness places the author's model credential inside
 its container. Omitting `environment` keeps the deployment image for all jobs.
 
 The image must provide what the eval job needs inside the jail, including
-bash and uv or the target's toolchain. Every job builds its own environment
-from the lockfile, so preinstalled Python packages do not replace that step.
-The kernel's shared seed cache still seeds each job's private cache.
+bash and uv or the target's toolchain. A command that uses uv builds a private
+environment from the lockfile, so preinstalled Python packages do not replace
+that step; the kernel's shared seed cache still seeds the job's private cache.
 
 ## Budgets
 

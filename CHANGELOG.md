@@ -8,7 +8,7 @@ Versions follow [SemVer](https://semver.org).
 
 ### Upgrading
 
-- Target image pins extend measurement cache identities; existing contracts and cache entries remain compatible, while older kernels reject contracts declaring `environment`.
+- Existing contracts and cached measurements stay compatible, but older kernels reject a contract that declares `environment`: upgrade the kernel before adding it.
 
 - The reusable review, summary and maintenance workflows now default to the codex backend. A caller that relied on the old `claude` default must now set `backend: claude`; otherwise its reviews post a could-not-run stub until an `openai_reviewer_key` secret is passed.
 - The sweep no longer moves pre-0.2.0 record fields into the inbox. Before upgrading, check that no active (not ended) run record carries `last_comment_id`, `last_review_id`, `last_review_comment_id` or `panel_wake_text`; if one does, run non-dry sweeps on 0.6.0 until those keys are gone, or its pending panel text and GitHub comment positions are lost. Ended records need nothing. Records keep these keys no longer: the next save drops them.
