@@ -516,7 +516,8 @@ def write_eval_job(
         check = shlex.quote(f"{image_sha256}  {image}")
         lines.append(
             f"echo {check} | sha256sum -c --status - || "
-            '{ echo "target image does not match its sha256 pin" >> "$EV/setup.log"; '
+            '{ echo "target image does not match its sha256 pin" '
+            '| tee -a "$EV/setup.log" > "$EV/stderr"; '
             'echo 97 > "$EV/exit-code"; exit 0; }'
         )
     if runtime is not None:

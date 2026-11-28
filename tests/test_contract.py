@@ -543,3 +543,14 @@ def test_target_environment_validates() -> None:
             )
     with pytest.raises(ValidationError):
         load_contract(PILOT_CONTRACT + "\nenvironment:\n  container: /image.sif\n", "owner/repo")
+
+
+def test_an_image_pin_is_part_of_the_measurement_signature() -> None:
+    """A different target image is a different ruler; no image keeps the old signature."""
+    env = "\nenvironment:\n  container: /shared/images/my-target.sif\n  sha256: '{}'\n"
+    plain = load_contract(PILOT_CONTRACT, "owner/repo").benchmarks[0]
+    first = load_contract(PILOT_CONTRACT + env.format("a" * 64), "owner/repo").benchmarks[0]
+    second = load_contract(PILOT_CONTRACT + env.format("b" * 64), "owner/repo").benchmarks[0]
+    assert "environment" not in dict(plain.measurement_signature())
+    assert first.measurement_signature() != second.measurement_signature()
+    assert first.model_copy().measurement_signature() == first.measurement_signature()
