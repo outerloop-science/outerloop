@@ -19,7 +19,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator, model_validator
 
 from outerloop import guidance_pack
 
@@ -265,6 +265,9 @@ class Benchmark(_StrictModel):
     # walltime (it selects the execution route), direction, floors, and
     # baseline protocol — defines the measurement or the claim's meaning.
     _WORKFLOW_DIALS = frozenset({"lines", "depth_k", "sleep_k", "display_digits"})
+    # the contract's target image pin, set by Contract: a different image is a
+    # different ruler, so it joins the signature (absent pins leave it as before)
+    _image_pin: str = PrivateAttr(default="")
 
     def measurement_signature(self) -> tuple:
         """The fields that determine how this benchmark is measured and what
@@ -279,7 +282,10 @@ class Benchmark(_StrictModel):
             data.pop("verification")
         if self.nodes == 1:  # every benchmark measured on one node before `nodes`
             data.pop("nodes")
-        return tuple(sorted((k, repr(v)) for k, v in data.items() if k not in self._WORKFLOW_DIALS))
+        signature = [(k, repr(v)) for k, v in data.items() if k not in self._WORKFLOW_DIALS]
+        if self._image_pin:
+            signature.append(("environment", repr(self._image_pin)))
+        return tuple(sorted(signature))
 
     @property
     def total_gpus(self) -> int:
@@ -471,7 +477,24 @@ class Channels(_StrictModel):
     branches: bool = True
 
 
+class Environment(_StrictModel):
+    """The target-maintained image for eval and launch jobs."""
+
+    container: str
+    sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+    @field_validator("container")
+    @classmethod
+    def _absolute_container(cls, value: str) -> str:
+        if not PurePosixPath(value).is_absolute():
+            raise ValueError("environment.container must be an absolute path")
+        if any(ord(c) < 0x20 or ord(c) == 0x7F for c in value):
+            raise ValueError("environment.container must not contain control characters")
+        return value
+
+
 class Contract(_StrictModel):
+    environment: Environment | None = None
     channels: Channels = Field(default_factory=Channels)
     benchmarks: list[Benchmark] = Field(min_length=1)
     budgets: Budgets
@@ -511,6 +534,13 @@ class Contract(_StrictModel):
         if value not in ("default", "none"):
             _guidance_dir(value)  # raises ScopeError on anything unsafe
         return value
+
+    @model_validator(mode="after")
+    def _pin_benchmark_images(self) -> Contract:
+        if self.environment is not None:
+            for bench in self.benchmarks:
+                bench._image_pin = self.environment.sha256
+        return self
 
     def benchmark(self, name: str) -> Benchmark:
         for bench in self.benchmarks:

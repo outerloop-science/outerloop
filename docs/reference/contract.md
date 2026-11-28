@@ -23,6 +23,7 @@ uv run python -m outerloop.contract_cli .outerloop.yaml
 | [`budgets`](#budgets) | the compute an attempt may spend | required |
 | [`scope`](#scope) | the paths the agents may write | required |
 | [`roadmap`](#roadmap) | the target's roadmap, read as context | required |
+| [`environment`](#environment) | the target image for evals and launches | deployment image |
 | [`channels`](#channels) | kernel-mediated sharing between agents | all on |
 | [`suite`](#suite) | one aggregate target across benchmarks | none |
 | [`steward`](#steward) | a separate maintenance lane's paths | none |
@@ -43,6 +44,30 @@ tells authors to take the base's version during folds. A solver
 ledger out of the agents' scope yourself.
 
 ## Top-level fields
+
+### `environment`
+
+Optional image override for evals and author launch jobs. Sessions always use
+the deployment's image. Omit this block to keep the deployment image everywhere.
+
+```yaml
+environment:
+  container: /shared/images/my-target.sif
+  sha256: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+```
+
+Both fields are required when `environment` is present. Unknown fields are refused.
+
+- `container`: string, absolute POSIX path to an image on the execution host.
+  Apptainer requires `.sif`; enroot requires `.sqsh`. Remote references such as
+  `hf://` are not supported.
+- `sha256`: string, exactly 64 lowercase hexadecimal characters, pinning the
+  image file's SHA-256 digest. Quote an all-digit digest in YAML.
+
+The kernel verifies the file and digest before writing jobs. A missing or
+unreadable file, digest mismatch or incompatible extension refuses the run,
+without falling back to the deployment image. Eval provenance records the
+image digest, and a changed pin invalidates cached baseline measurements.
 
 ### `benchmarks`
 

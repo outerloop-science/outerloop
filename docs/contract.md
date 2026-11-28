@@ -91,6 +91,34 @@ measure the base tree once per base commit instead, which halves eval spend.
 That comparison is unpaired, so the contract must then declare a positive
 floor, and you should calibrate it across seeds.
 
+## A target image
+
+Use a target image when your benchmark needs system libraries or runtimes
+that the deployment's image does not provide, such as video decoding or
+headless rendering libraries. The target maintains the image and pins its bytes:
+
+```yaml
+environment:
+  container: /shared/images/my-target.sif
+  sha256: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+```
+
+Run `sha256sum /shared/images/my-target.sif` and copy only the 64-character
+digest into `sha256`. Both fields are required. Apptainer uses `.sif` images; enroot uses
+`.sqsh` images. The file must exist on the execution host with the declared
+digest, or the run is refused before jobs are written. Each job checks the
+digest again before it starts, so a file replaced while a job waits in the
+queue fails that job instead of running different bytes.
+
+This image covers evals and author launches. Sessions keep the deployment's
+image because the session harness places the author's model credential inside
+its container. Omitting `environment` keeps the deployment image for all jobs.
+
+The image must provide what the eval job needs inside the jail, including
+bash and uv or the target's toolchain. A command that uses uv builds a private
+environment from the lockfile, so preinstalled Python packages do not replace
+that step; the kernel's shared seed cache still seeds the job's private cache.
+
 ## Budgets
 
 `runs_per_week` caps how many attempts may start per week. For a GPU

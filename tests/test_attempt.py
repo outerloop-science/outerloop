@@ -793,6 +793,7 @@ class ScriptedHarness:
     edits: dict[str, str]
     text: str = "Report: swapped construction heuristic; tours shortened."
     submit: bool = False
+    container_image: str = ""
 
     def run(self, brief_text, workspace, resume_session_id=None) -> SessionResult:
         for rel, content in self.edits.items():
@@ -934,6 +935,7 @@ def run_live(
     eval_image="",
     submit=False,
     task_hypothesis="",
+    harness=None,
 ) -> tuple:
     github = FakeGitHub()
     queue = list(values)
@@ -942,7 +944,7 @@ def run_live(
             config=RunConfig(target="org/pilot", benchmark="tsp"),
             run_root=tmp_path / "state",
             run_id=run_id,
-            harness=ScriptedHarness(edits=edits, submit=submit),
+            harness=harness or ScriptedHarness(edits=edits, submit=submit),
             github=github,  # type: ignore[arg-type]
             bot_auth=NoAuth(),
             now=1_000_000.0,
@@ -8831,3 +8833,86 @@ def test_an_old_tool_note_key_does_not_swallow_the_new_note(tmp_path) -> None:
         "tool::0",
         f"tool:{tool_digest()}",
     }
+
+
+@pytest.mark.parametrize("phase", ["eval", "launch", "wake"])
+def test_target_image_jobs_keep_session_image(tmp_path, monkeypatch, phase) -> None:
+    import hashlib
+    import json
+
+    image = tmp_path / "target.sif"
+    image.write_bytes(b"target runtime")
+    digest = hashlib.sha256(image.read_bytes()).hexdigest()
+    contract = CONTRACT_SYSCALLS if phase == "launch" else CONTRACT_DISPATCH
+    contract += f"\nenvironment:\n  container: {image}\n  sha256: '{digest}'\n"
+    if phase == "wake":
+        from outerloop.measure import DispatchSettings
+
+        real_measurer = DispatchSettings.measurer
+        state, run_id = _write_parked_candidate(tmp_path, monkeypatch, contract=contract)
+        monkeypatch.setattr(DispatchSettings, "measurer", real_measurer)
+    else:
+        repo = _seed_target(tmp_path, monkeypatch, contract)
+    dispatch = _fake_dispatch(image="/shared/images/agent.sif")
+    edits = {"src/pilot/solvers/tsp.py": "def solve(): return 'better'\n"}
+    if phase == "launch":
+        edits[".outerloop/syscall.json"] = json.dumps(
+            {"type": "sleep", "launches": [{"name": "probe", "command": "uv run probe.py"}]}
+        )
+    harness = ScriptedHarness(edits=edits, submit=phase == "eval", container_image=dispatch.image)
+    if phase == "wake":
+        outcome = resume_run(
+            state,
+            run_id,
+            dispatch=dispatch,
+            github=FakeGitHub(),  # type: ignore[arg-type]
+            bot_auth=NoAuth(),
+            now=1_000_100.0,
+            harness=harness,
+        )
+    else:
+        outcome, _ = run_live(
+            tmp_path, repo, edits, [], dispatch=dispatch, submit=phase == "eval", harness=harness
+        )
+    assert outcome.outcome == "parked"
+    run_dir = tmp_path / "state" / "runs" / "tsp-1"
+    scripts = list(run_dir.glob("eval-*/job.sh"))
+    assert scripts
+    assert all(str(image) in script.read_text() for script in scripts)
+    assert dispatch.image == harness.container_image == "/shared/images/agent.sif"
+    if phase != "launch":
+        assert {p.read_text() for p in run_dir.glob("eval-*/image-sha256")} == {digest}
+
+
+@pytest.mark.parametrize("failure", ["missing", "digest"])
+def test_target_image_refuses_before_writing_jobs(tmp_path, monkeypatch, failure) -> None:
+    image = tmp_path / "target.sif"
+    if failure == "digest":
+        image.write_bytes(b"wrong image")
+    contract = CONTRACT_DISPATCH + f"\nenvironment:\n  container: {image}\n  sha256: '{'a' * 64}'\n"
+    repo = _seed_target(tmp_path, monkeypatch, contract)
+    dispatch = _fake_dispatch()
+    outcome, _ = run_live(tmp_path, repo, {}, [], dispatch=dispatch, submit=True)
+    assert outcome.outcome == "attempt-error"
+    assert not list((tmp_path / "state" / "runs" / "tsp-1").glob("eval-*/job.sh"))
+    note = load_record(tmp_path / "state", "tsp-1").ending_note
+    assert str(image) in note and "expected sha256" in note and "actual" in note
+    assert not any(argv[0] == "sbatch" for argv in dispatch.compute.runner.seen)
+
+
+@pytest.mark.parametrize("runtime,suffix", [("enroot", ".sif"), ("apptainer", ".sqsh")])
+def test_target_image_refuses_runtime_format(tmp_path, monkeypatch, runtime, suffix) -> None:
+    from outerloop.contract import load_contract
+    from outerloop.measure import TargetImageError, image_digest
+
+    monkeypatch.setenv("OUTERLOOP_CONTAINER_RUNTIME", runtime)
+    image = tmp_path / f"target{suffix}"
+    image.write_bytes(b"image")
+    contract = load_contract(
+        CONTRACT
+        + f"\nenvironment:\n  container: {image}\n  sha256: '{image_digest(str(image))}'\n",
+        "owner/repo",
+    )
+    with pytest.raises(TargetImageError, match="requires"):
+        _fake_dispatch().for_contract(contract)
+    assert not list(tmp_path.glob("eval-*"))

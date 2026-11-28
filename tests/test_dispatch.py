@@ -958,3 +958,33 @@ def test_candidate_snapshot_names_run_without_changing_tree_or_parent(tmp_path):
     assert ws.git("rev-parse", f"{candidate.commit}^").strip() == base
     assert candidate.ref.startswith("refs/dispatch/")
     assert ws.git("rev-parse", candidate.ref).strip() == candidate.commit
+
+
+def test_a_pinned_image_that_changed_in_the_queue_fails_the_job(tmp_path):
+    """The job re-hashes a pinned target image before the jail starts: a file
+    replaced while the job waited records a setup failure and never runs."""
+    from outerloop.container import ApptainerRuntime
+
+    repo = _repo(tmp_path)
+    sha = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"], check=True, capture_output=True, text=True
+    ).stdout.strip()
+    image = tmp_path / "target.sif"
+    image.write_text("replaced")
+    script = write_eval_job(
+        tmp_path / "run",
+        "candidate",
+        repo_root=repo,
+        snapshot_sha=sha,
+        command="true",
+        image=str(image),
+        image_sha256="0" * 64,
+        container_runtime=ApptainerRuntime(str(tmp_path / "no-apptainer")),
+    )
+    scratch = tmp_path / "tmp"
+    scratch.mkdir()
+    env = {"PATH": os.environ["PATH"], "HOME": str(tmp_path), "TMPDIR": str(scratch)}
+    subprocess.run(["sh", str(script)], env=env, check=True)
+    ev = tmp_path / "run" / "eval-candidate"
+    assert (ev / "exit-code").read_text().strip() == "97"
+    assert "does not match its sha256 pin" in (ev / "setup.log").read_text()

@@ -322,6 +322,7 @@ def write_eval_job(
     snapshot_sha: str,
     command: str,
     image: str,
+    image_sha256: str = "",
     container_runtime: ContainerRuntime | None = None,
     extra_env: dict[str, str] | None = None,
     artifacts: tuple[str, ...] = (),
@@ -509,6 +510,16 @@ def write_eval_job(
     mask = f'"${LOCAL_GPU_MASK}"'
     # only a local job's own mask counts: one inherited into a Slurm job is stale
     lines.append(f'if [ -n "${{SLURM_JOB_ID-}}" ]; then unset {LOCAL_GPU_MASK}; fi')
+    if runtime is not None and image_sha256:
+        # a pinned target image is re-hashed where it runs: the file may have
+        # been replaced while the job waited in the queue
+        check = shlex.quote(f"{image_sha256}  {image}")
+        lines.append(
+            f"echo {check} | sha256sum -c --status - || "
+            '{ echo "target image does not match its sha256 pin" '
+            '| tee -a "$EV/setup.log" > "$EV/stderr"; '
+            'echo 97 > "$EV/exit-code"; exit 0; }'
+        )
     if runtime is not None:
         jail = Jail(
             image,

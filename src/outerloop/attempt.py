@@ -94,7 +94,13 @@ from outerloop.ledger_events import (
 )
 from outerloop.limits import bound_limits, capped_limits, clamp_bound_limits, effective_limits
 from outerloop.markers import has_marker, marker
-from outerloop.measure import DispatchedMeasurer, DispatchSettings, measured_image
+from outerloop.measure import (
+    DispatchedMeasurer,
+    DispatchSettings,
+    TargetImageError,
+    measured_image,
+    verify_target_image,
+)
 from outerloop.number_check import measured_values as measured_from_events
 from outerloop.orchestrator import (
     MAX_REPORT_BODY,
@@ -1042,6 +1048,7 @@ def _make_launcher(
         from outerloop.operator_limits import run_target, state_root, submit_batch
         from outerloop.syscall import array_spec
 
+        verify_target_image(dispatch.image, dispatch.image_sha256)
         specs = []
         for launch in request.launches:
             # a sweep is ONE Slurm job array (`--array=0-N%K`): the queue
@@ -1055,6 +1062,7 @@ def _make_launcher(
                 snapshot_sha=sha,
                 command=launch.command,
                 image=dispatch.image,
+                image_sha256=dispatch.image_sha256,
                 artifacts=launch.artifacts,
                 artifact_max_bytes=MAX_ARTIFACT_BYTES,
                 gpus=gpus,
@@ -3038,7 +3046,7 @@ def resume_run(
             harness=harness,
             spec=spec,
         )
-    except BenchmarkNotFoundError as exc:
+    except (BenchmarkNotFoundError, TargetImageError) as exc:
         return _end_refused_wake(
             run_root, load_record(run_root, run_id), exc, now, secrets, bot_auth, forge=github
         )
@@ -3229,6 +3237,7 @@ def _resume_run(
     # its contract must not have the wake gate on the doctored rules.
     contract_text = contract_at(ws, base_sha)
     contract = load_contract(contract_text, record.target)
+    dispatch = dispatch.for_contract(contract)
     bench = contract.benchmark(record.benchmark)
     if contract.channels != current_contract.channels:
         # Keep the sealed scope, evaluation and verification rules, applying only
@@ -4413,9 +4422,11 @@ def publish(
             return refuse("Publish refused: the base contract's measurement signature changed.")
         current_bench = current.benchmark(bench.name)
 
-        if _publish_signature(current_bench) != _publish_signature(
-            pinned_bench
-        ) or _publish_signature(pinned_bench) != _publish_signature(bench):
+        if (
+            current.environment != pinned.environment
+            or _publish_signature(current_bench) != _publish_signature(pinned_bench)
+            or _publish_signature(pinned_bench) != _publish_signature(bench)
+        ):
             return refuse("Publish refused: the base contract's measurement signature changed.")
     except BenchmarkNotFoundError as exc:
         return _end_refused_wake(
@@ -5054,6 +5065,16 @@ def live_attempt(
         _exclude_merge_artifacts(workspace)
         contract_text = contract_text_in_tree(workspace)
         contract = load_contract(contract_text, config.target)
+        eval_image_sha256 = ""
+        if contract.environment is not None:
+            if dispatch is not None:
+                dispatch = dispatch.for_contract(contract)
+            else:
+                # inline evals take the image too, without inventing dispatch
+                # settings (which would enable launches and sleeps nothing wakes)
+                verify_target_image(contract.environment.container, contract.environment.sha256)
+                eval_image = contract.environment.container
+                eval_image_sha256 = contract.environment.sha256
         # guidance is read from the SAME base-branch ref the contract tree
         # was checked out from, via git objects only (never the working
         # tree, where a symlink could read outside the repo) — before any
@@ -5317,6 +5338,7 @@ def live_attempt(
                 # a configured image contains LOCAL evals too — the cluster
                 # triple being incomplete must not silently drop the jail
                 image=dispatch.image if dispatch is not None else eval_image,
+                image_sha256=dispatch.image_sha256 if dispatch is not None else eval_image_sha256,
                 account="",
                 partition="",
                 eval_minutes=int(eval_minutes or 0),
