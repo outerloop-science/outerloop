@@ -8,11 +8,15 @@ Versions follow [SemVer](https://semver.org).
 
 ### Upgrading
 
+- Target image pins extend measurement cache identities; existing contracts and cache entries remain compatible, while older kernels reject contracts declaring `environment`.
+
 - The reusable review, summary and maintenance workflows now default to the codex backend. A caller that relied on the old `claude` default must now set `backend: claude`; otherwise its reviews post a could-not-run stub until an `openai_reviewer_key` secret is passed.
 - The sweep no longer moves pre-0.2.0 record fields into the inbox. Before upgrading, check that no active (not ended) run record carries `last_comment_id`, `last_review_id`, `last_review_comment_id` or `panel_wake_text`; if one does, run non-dry sweeps on 0.6.0 until those keys are gone, or its pending panel text and GitHub comment positions are lost. Ended records need nothing. Records keep these keys no longer: the next save drops them.
 - `OUTERLOOP_CONTAINER_RUNTIME=enroot` is understood only from this release. An older kernel ignores it and uses Apptainer, so before rolling back past it switch the setting back to Apptainer (or clear it) and point `OUTERLOOP_IMAGE` back at the `.sif` (or rerun `outerloop init`); otherwise the rolled-back kernel runs on a runtime that may be absent and hands the `.sqsh` to Apptainer.
 
 ### Added
+
+- `environment.container` selects a digest-pinned target image for evals and launches while sessions retain the deployment image.
 
 - enroot as a second container runtime behind the `ContainerRuntime` seam, for the GPU-cloud Slurm clusters (CoreWeave, AWS, Azure, DGX Cloud) that pair enroot with pyxis and often have no Apptainer. Set `OUTERLOOP_CONTAINER_RUNTIME=enroot` and point `OUTERLOOP_IMAGE` at the `.sqsh` image, or let `outerloop init` propose it when enroot is installed and Apptainer is not. A jail gets the same walls as Apptainer's `--containall --cleanenv`: a cleared environment, no host home, a read-only image, a minimal `/dev`, private `/tmp`, and its own process and IPC namespaces on enroot 4.2+; a mount, hook or variable a site adds to its enroot configuration never reaches a jail. Where those namespaces cannot start, the jail is refused unless the operator opts in with `OUTERLOOP_ENROOT_SHARED_IPC=1` (a shared IPC namespace) or `OUTERLOOP_ENROOT_SHARED_PROCESSES=1` (a shared process view too); the loop names the accepted gap once at start. The build workflow now publishes `.sqsh` images for x86-64 and ARM64 next to the `.sif`, and an ARM64 `.sif`, all from the one recipe. See [running on enroot](docs/install.md#running-on-enroot).
 

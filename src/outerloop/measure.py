@@ -23,11 +23,13 @@ import json
 import logging
 import os
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
 from outerloop.compute import GONE, Compute, JobSpec, is_terminal
+from outerloop.container import runtime_from_env
+from outerloop.contract import Contract
 from outerloop.dispatch import (
     eval_job_spec,
     read_eval_result,
@@ -57,6 +59,28 @@ def image_digest(image: str) -> str:
         return _image_digests[key]
     except OSError:
         return ""
+
+
+class TargetImageError(ValueError):
+    """The target image cannot be used with its declared pin and runtime."""
+
+
+def verify_target_image(image: str, sha256: str) -> None:
+    """Refuse an unreadable, changed or incompatible target image."""
+    if not sha256:
+        return
+    actual = image_digest(image)
+    detail = (
+        f"target image {image!r}: expected sha256 {sha256}, "
+        f"actual {actual or '<missing or unreadable>'}"
+    )
+    if actual != sha256:
+        raise TargetImageError(detail)
+    runtime = runtime_from_env()
+    if Path(image).suffix != runtime.image_suffix:
+        raise TargetImageError(
+            f"{detail}; {type(runtime).__name__} requires {runtime.image_suffix}"
+        )
 
 
 def measured_image(image: str, eval_files: tuple[Path, ...]) -> str:
@@ -340,6 +364,11 @@ class DispatchedMeasurer:
 
     gpu_type: str = ""
     gpu_extra: tuple[str, ...] = ()
+    image_sha256: str = ""
+
+    @property
+    def cache_image(self) -> str:
+        return f"{self.image}@sha256:{self.image_sha256}" if self.image_sha256 else self.image
 
     def _placement(self, m: Measure) -> tuple[str, str]:
         if m.gpus <= 0 or not self.compute.has_lanes:
@@ -366,7 +395,7 @@ class DispatchedMeasurer:
         # (`a`+`bc` != `ab`+`c`).
         env = "".join(f"\0{k}={v}" for k, v in sorted(m.env().items()))
         return (
-            f"{self.image}\0{m.name}\0{m.tree_sha}\0{m.command}\0{m.metric}"
+            f"{self.cache_image}\0{m.name}\0{m.tree_sha}\0{m.command}\0{m.metric}"
             f"\0{m.gpus}\0{self.gpu_type}{env}" + (f"\0\0nodes={m.nodes}" if m.nodes > 1 else "")
             # a double NUL cannot start an env entry, so this never aliases one
         )
@@ -514,6 +543,7 @@ class DispatchedMeasurer:
         return f.read_text().strip() if f.exists() else ""
 
     def _dispatch(self, m: Measure) -> str:
+        verify_target_image(self.image, self.image_sha256)
         script = write_eval_job(
             self.run_dir,
             self._slot(m),
@@ -721,6 +751,16 @@ class DispatchSettings:
     gpu_lanes: dict[str, GpuLane] = field(default_factory=dict)
     target: str = ""
 
+    image_sha256: str = ""
+
+    def for_contract(self, contract: Contract) -> DispatchSettings:
+        """Bind the trusted contract's image for fresh climbs and wakes."""
+        if contract.environment is None:
+            return self
+        env = contract.environment
+        verify_target_image(env.container, env.sha256)
+        return replace(self, image=env.container, image_sha256=env.sha256)
+
     def lane(self, gpus: int) -> GpuLane:
         if gpus <= 0 or not self.compute.has_lanes:
             return GpuLane(self.partition, self.account)
@@ -766,6 +806,7 @@ class DispatchSettings:
             run_dir=run_dir,
             repo_root=repo_root,
             image=self.image,
+            image_sha256=self.image_sha256,
             account=self.account,
             qos=self.qos,
             partition=self.partition,

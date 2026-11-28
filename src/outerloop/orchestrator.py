@@ -1031,7 +1031,7 @@ def measure_and_decide(
     # cross-seed noise (the loader requires one). A miss measures both and
     # records the baseline for the next attempt.
     cache_dir = getattr(measurer, "baseline_cache", None)
-    image = str(getattr(measurer, "image", ""))
+    image = str(getattr(measurer, "cache_image", getattr(measurer, "image", "")))
     cached = (
         read_baseline_cache(
             cache_dir,
@@ -2137,7 +2137,7 @@ def attempt_once(
                     cache_dir,
                     bench.name,
                     base_sha,
-                    image=str(getattr(measurer, "image", "")),
+                    image=str(getattr(measurer, "cache_image", getattr(measurer, "image", ""))),
                     command=bench.command,
                     metric=bench.metric,
                     seed_env=bench.seed_env or "",

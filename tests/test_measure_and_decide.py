@@ -54,6 +54,8 @@ class FakeMeasurer:
     accumulates every measure across ALL calls (the decision measures in two
     phases: baseline+candidate, then — only if credited — siblings)."""
 
+    cache_image: str
+
     def __init__(
         self,
         values: dict[str, float] | None = None,
@@ -591,3 +593,34 @@ def test_suite_unlock_uses_exact_measured_relative_gain(baseline, candidate, pas
     )
     assert isinstance(out, MeasureOK) is passes
     assert out.suite[0].rule == ("gain-unlocked" if passes else "insufficient-gain")
+
+
+def test_cached_baseline_distinguishes_target_image_pins(tmp_path):
+    from dataclasses import replace
+
+    from outerloop.compute import LocalCompute
+    from outerloop.measure import DispatchSettings
+
+    contract = load_contract(CACHED_CONTRACT, "owner/repo")
+    settings = DispatchSettings(LocalCompute(), "/shared/images/target.sif", "", "")
+    legacy = settings.measurer(tmp_path, tmp_path, 1, "old")
+    pinned = replace(settings, image_sha256="a" * 64).measurer(tmp_path, tmp_path, 1, "new")
+    changed = replace(settings, image_sha256="b" * 64).measurer(tmp_path, tmp_path, 1, "newer")
+    # A path-only cache entry from an older kernel remains readable. Introducing
+    # or changing a pin at that same path must measure the baseline again.
+    for image, expected in ((legacy, 2), (legacy, 1), (pinned, 2), (pinned, 1), (changed, 2)):
+        fake = FakeMeasurer({"baseline": 0.5, "candidate": 0.6})
+        fake.baseline_cache = tmp_path / "baselines"
+        fake.cache_image = image.cache_image
+        measure_and_decide(
+            contract,
+            contract.benchmark("main"),
+            base_sha=BASE,
+            candidate_sha=CAND,
+            seed=7,
+            suite_seed=0,
+            measured_paths=("src/model.py",),
+            measurer=fake,
+            min_relative_improvement=0.005,
+        )
+        assert len(fake.per_call[0]) == expected

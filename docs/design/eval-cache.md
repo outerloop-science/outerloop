@@ -75,50 +75,48 @@ run. Both are what the image is for.
 
 ## Change 2: a target image
 
-The architecture note already reserves a per-target Apptainer image as where
-a repository's dependency world belongs; today one shared agent image serves
-every target and the deployment names it (`OUTERLOOP_IMAGE`). The contract
-gains the knob the architecture note and the roadmap already name,
-`environment.container`, pinned to content:
+*Shipped in minimal form: an absolute image path and required SHA-256 pin.*
+
+A benchmark may need system libraries that the shared agent image lacks.
+The target can maintain its own runtime image and declare it in the contract:
 
 ```yaml
 environment:
-  container: hf://outerloop-science/speedrun-image@<revision sha>   # or a path plus sha256
+  container: /shared/images/my-target.sif
+  sha256: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 ```
 
-- **Evals and launches only.** The kernel resolves the reference once per
-  tick (the Hub cache for `hf://`, the path as given otherwise), verifies the
-  digest, and hands the path to that target's eval and launch jobs. Sessions
-  keep the deployment's image: the session harness places the author's model
-  credential inside its container, and a target-maintained image must never
-  be where that credential lands. The deployment's image (`OUTERLOOP_IMAGE`) is
-  the default for targets that name none — the contract as it stands since
-  the agent image shipped; the architecture note's older line about a
-  uv-managed environment for such targets is updated to say so.
-- **What the image carries is a seed cache, not an installed torch.** Every
-  job builds its private environment from the lockfile regardless of what is
-  installed in the image, so preinstalled packages would be installed again.
-  The image instead ships the target's warmed uv cache at a known path, and
-  the job seeds its scratch cache from there by copy — the same copy as
-  Change 1, from a read-only source inside the image instead of the state
-  root. That works with the private environment rather than around it, and
-  it makes the dependency set part of a pinned artifact: a re-run months later
-  installs the same bytes.
-- **Digests, not tags.** A mutable reference can change under a measured
-  result; the knob takes a revision or a checksum and the kernel refuses a
-  bare tag.
-- The target maintains its own recipe (`containers/` in its repo, built by a
-  workflow like the kernel's), the way it maintains its lockfile. Trust: the
-  image runs the target's own code in the eval jail and reaches nothing a job
-  could not already reach; a hostile image hurts only its own evals.
+Evals and launches use this image. Sessions keep the deployment's image
+because their harness places the author's model credential inside the container.
+Without `environment`, all jobs keep the deployment's image.
+
+Fresh climbs and wakes bind the trusted base contract through
+`DispatchSettings.for_contract`. That method verifies the file's digest using
+`measure.image_digest`, cached by path, size and mtime, before substituting the
+image. Missing files, digest mismatches and extensions incompatible with the
+runtime refuse the run. Eval and launch writers check again before writing a
+job, and never fall back to the agent image.
+
+Eval jobs record the selected image's digest in `image-sha256`. Both the eval
+result identity and the target-wide baseline identity include the pin, so
+replacing an image at the same path cannot reuse measurements from an older pin.
+Contracts without this field keep their existing cache identities. Existing
+cache entries remain readable and miss when a target introduces a pin.
+
+The image provides system libraries and the tools needed inside the jail,
+including bash and uv or the target's toolchain. Each job still builds its
+private environment from the lockfile and copies the kernel-warmed seed cache.
+
+Deferred: `hf://` resolution and an in-image seed cache. There is no reserved
+seed-cache path inside the image in this implementation.
 
 ## Order
 
 1. The seed cache, kernel side: the `--no-build` warmer with its tests, and a
    job-script test that a present seed's contents are copied into the job's
    cache and an absent seed is skipped.
-2. The `environment.container` knob (evals and launches, digest-pinned) and
-   the in-image seed path.
+2. The `environment.container` knob (shipped), followed by remote image
+   resolution and the in-image seed path (deferred).
 3. Speedrun's image recipe, in that repository.
 
 Open: whether the warmer should also seed the *session's* environment (the

@@ -471,7 +471,22 @@ class Channels(_StrictModel):
     branches: bool = True
 
 
+class Environment(_StrictModel):
+    """The target-maintained image for eval and launch jobs."""
+
+    container: str
+    sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+    @field_validator("container")
+    @classmethod
+    def _absolute_container(cls, value: str) -> str:
+        if not PurePosixPath(value).is_absolute():
+            raise ValueError("environment.container must be an absolute path")
+        return value
+
+
 class Contract(_StrictModel):
+    environment: Environment | None = None
     channels: Channels = Field(default_factory=Channels)
     benchmarks: list[Benchmark] = Field(min_length=1)
     budgets: Budgets
