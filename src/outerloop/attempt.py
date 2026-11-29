@@ -5046,6 +5046,9 @@ def live_attempt(
     # exception path cannot rely on names bound inside the try
     salvage: dict[str, object] = {}
     try:
+        # resolved here, after the record exists: a failed lookup ends the run
+        # through the attempt-error path instead of stranding a claimed issue
+        base_branch = base_branch or github.default_branch(config.target)
         ws = Workspace.clone_for_channels(
             github.clone_url(config.target),
             workspace,
@@ -6201,7 +6204,7 @@ def main() -> int:
                     agent_id=args.agent_id,
                     bot_login=forge_identity(forge),
                 ),
-                base_branch=args.base_branch or forge.default_branch(args.target),
+                base_branch=args.base_branch,  # empty: live_attempt asks the forge
                 run_root=args.run_root,
                 run_id=run_id,
                 harness=build_harness(

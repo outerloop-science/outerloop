@@ -4902,20 +4902,28 @@ def test_base_dial_reads_an_explicit_base_when_the_default_branch_is_unreadable(
 def test_a_fresh_climb_targets_the_repositorys_default_branch(
     tmp_path: Path, monkeypatch: Any
 ) -> None:
-    """Without --base-branch a fresh climb builds on the repository's default
-    branch, which need not be `main`; an explicit --base-branch still wins."""
+    """Without --base-branch a fresh climb clones the repository's default
+    branch, which need not be `main`; an explicit --base-branch still wins and
+    skips the lookup; a failed lookup ends the run through its record."""
     import sys
 
     import pytest
 
     import outerloop.attempt as attempt_mod
+    from outerloop.runstate import load_record
 
     class _Stop(BaseException):
         pass
 
+    lookups: list[str] = []
+
     class _Forge:
+        fail = False
+
         def default_branch(self, repo: str) -> str:
-            assert repo == "org/repo"
+            lookups.append(repo)
+            if self.fail:
+                raise RuntimeError("forge unreachable")
             return "agent"
 
         def secrets(self) -> tuple[str, ...]:
@@ -4924,6 +4932,10 @@ def test_a_fresh_climb_targets_the_repositorys_default_branch(
         def credential(self) -> None:
             return None
 
+        def clone_url(self, repo: str) -> str:
+            return f"https://example.invalid/{repo}.git"
+
+    forge = _Forge()
     for name in ("pat", "key"):
         f = tmp_path / name
         f.write_text("t")
@@ -4944,18 +4956,30 @@ def test_a_fresh_climb_targets_the_repositorys_default_branch(
         "--min-free-gb",
         "0",
     ]
-    seen: list[str] = []
+    cloned: list[str] = []
 
-    def fake_live_attempt(**kwargs: Any) -> Any:
-        seen.append(kwargs["base_branch"])
+    def fake_clone(url: str, dest: Any, target: str, base_branch: str, *a: Any, **k: Any) -> Any:
+        cloned.append(base_branch)
         raise _Stop
 
-    monkeypatch.setattr(attempt_mod, "forge_from_env", lambda *a, **k: _Forge())
+    monkeypatch.setattr(attempt_mod, "forge_from_env", lambda *a, **k: forge)
     monkeypatch.setattr(attempt_mod, "forge_identity", lambda forge: "bot")
-    monkeypatch.setattr(attempt_mod, "live_attempt", fake_live_attempt)
     monkeypatch.setattr(attempt_mod, "build_harness", lambda *a, **k: None)
-    for args, expected in ((argv, "agent"), ([*argv, "--base-branch", "dev"], "dev")):
+    monkeypatch.setattr(attempt_mod.Workspace, "clone_for_channels", staticmethod(fake_clone))
+    for args, expected, looked_up in (
+        (argv, "agent", ["org/repo"]),
+        ([*argv, "--base-branch", "dev"], "dev", []),
+    ):
         monkeypatch.setattr(sys, "argv", args)
         with pytest.raises(_Stop):
             attempt_mod.main()
-        assert seen.pop() == expected
+        assert cloned.pop() == expected
+        assert lookups == looked_up
+        lookups.clear()
+
+    forge.fail = True
+    monkeypatch.setattr(sys, "argv", argv)
+    attempt_mod.main()
+    assert cloned == []
+    run_dirs = sorted((tmp_path / "runs").iterdir())
+    assert load_record(tmp_path, run_dirs[-1].name).state == "ended"
