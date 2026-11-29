@@ -213,6 +213,7 @@ def test_binding_survives_setting_change(deployment, monkeypatch, backend, queue
             credential=lambda: SimpleNamespace(token=lambda: "bot"),
             secrets=lambda: ("bot",),
             clone_url=lambda target: f"https://github.com/{target}.git",
+            default_branch=lambda target: "main",
         ),
     )
     monkeypatch.setattr(attempt, "_dispatch_settings", lambda *a: None)

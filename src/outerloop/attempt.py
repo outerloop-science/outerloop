@@ -5046,6 +5046,9 @@ def live_attempt(
     # exception path cannot rely on names bound inside the try
     salvage: dict[str, object] = {}
     try:
+        # resolved here, after the record exists: a failed lookup ends the run
+        # through the attempt-error path instead of stranding a claimed issue
+        base_branch = base_branch or github.default_branch(config.target)
         ws = Workspace.clone_for_channels(
             github.clone_url(config.target),
             workspace,
@@ -5732,7 +5735,9 @@ def main() -> int:
         metavar="RUN_ID",
         help="wake a parked dispatched run instead of starting a fresh climb",
     )
-    parser.add_argument("--base-branch", default="main")
+    # empty: a fresh climb targets the repository's default branch; a wake
+    # reads the branch its original climb recorded
+    parser.add_argument("--base-branch", default="")
     parser.add_argument("--panel-skip", default="")
     # All three default from the chain env the tick sets on the climb job, so
     # a contained run with OUTERLOOP_{IMAGE,ACCOUNT,PARTITION} set selects
@@ -6077,7 +6082,7 @@ def main() -> int:
                 bot_auth=bot_auth,
                 now=time.time(),
                 secrets=wake_secrets,
-                base_branch=args.base_branch,
+                base_branch=args.base_branch or "main",
                 panel_lenses=wake_lenses,
                 panel_skip=args.panel_skip,
                 harness=wake_harness,
@@ -6199,7 +6204,7 @@ def main() -> int:
                     agent_id=args.agent_id,
                     bot_login=forge_identity(forge),
                 ),
-                base_branch=args.base_branch,
+                base_branch=args.base_branch,  # empty: live_attempt asks the forge
                 run_root=args.run_root,
                 run_id=run_id,
                 harness=build_harness(

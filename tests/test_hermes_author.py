@@ -86,6 +86,7 @@ def test_attempt_builds_effective_hermes_author(hermes_config, monkeypatch, tmp_
             credential=lambda: SimpleNamespace(token=lambda: "bot"),
             secrets=lambda: ("bot",),
             clone_url=lambda target: f"https://github.com/{target}.git",
+            default_branch=lambda target: "main",
         ),
     )
     monkeypatch.setattr(attempt, "model_key", lambda *a: "author-key")
