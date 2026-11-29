@@ -4897,3 +4897,65 @@ def test_base_dial_reads_an_explicit_base_when_the_default_branch_is_unreadable(
     )
     assert tick_mod._base_dial(Down(), "o/r", {"base": {"ref": "dev"}}, None, "o/r") == "auto"
     assert tick_mod._base_dial(Down(), "o/r", {}, None, "o/r") == "manual"  # no base: doubt
+
+
+def test_a_fresh_climb_targets_the_repositorys_default_branch(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    """Without --base-branch a fresh climb builds on the repository's default
+    branch, which need not be `main`; an explicit --base-branch still wins."""
+    import sys
+
+    import pytest
+
+    import outerloop.attempt as attempt_mod
+
+    class _Stop(BaseException):
+        pass
+
+    class _Forge:
+        def default_branch(self, repo: str) -> str:
+            assert repo == "org/repo"
+            return "agent"
+
+        def secrets(self) -> tuple[str, ...]:
+            return ()
+
+        def credential(self) -> None:
+            return None
+
+    for name in ("pat", "key"):
+        f = tmp_path / name
+        f.write_text("t")
+        f.chmod(0o600)
+    argv = [
+        "attempt",
+        "--target",
+        "org/repo",
+        "--benchmark",
+        "b",
+        "--run-root",
+        str(tmp_path),
+        "--uncontained",
+        "--pat-file",
+        str(tmp_path / "pat"),
+        "--key-file",
+        str(tmp_path / "key"),
+        "--min-free-gb",
+        "0",
+    ]
+    seen: list[str] = []
+
+    def fake_live_attempt(**kwargs: Any) -> Any:
+        seen.append(kwargs["base_branch"])
+        raise _Stop
+
+    monkeypatch.setattr(attempt_mod, "forge_from_env", lambda *a, **k: _Forge())
+    monkeypatch.setattr(attempt_mod, "forge_identity", lambda forge: "bot")
+    monkeypatch.setattr(attempt_mod, "live_attempt", fake_live_attempt)
+    monkeypatch.setattr(attempt_mod, "build_harness", lambda *a, **k: None)
+    for args, expected in ((argv, "agent"), ([*argv, "--base-branch", "dev"], "dev")):
+        monkeypatch.setattr(sys, "argv", args)
+        with pytest.raises(_Stop):
+            attempt_mod.main()
+        assert seen.pop() == expected
