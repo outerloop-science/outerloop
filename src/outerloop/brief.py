@@ -124,7 +124,7 @@ class BudgetState:
     """What is left, so the session can plan within its means."""
 
     gpu_hours_remaining: float
-    runs_remaining_this_week: int
+    runs_remaining_this_week: int  # weekly attempts left AFTER this one (it counts as used)
 
 
 @dataclass(frozen=True)
@@ -371,7 +371,10 @@ def render(brief: SessionBrief) -> str:
         ),
         brief.review_topup,
         f"GPU-hours remaining: {brief.budget.gpu_hours_remaining}",
-        f"Runs remaining this week: {brief.budget.runs_remaining_this_week}",
+        # the rendered remainder already counts this attempt as used: its own
+        # budget was granted at spawn ("Runs remaining: 0" read as a launch ban)
+        f"Attempts left this week after this one: {brief.budget.runs_remaining_this_week}. "
+        "That count limits only new attempts; this attempt's own budget is available to it.",
     ]
     if brief.syscalls and brief.channels.get("messages", True):
         parts += [

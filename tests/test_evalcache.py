@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from types import SimpleNamespace
 
-from outerloop.evalcache import LOCK_HASH, lockfile_hash, seed_dir, warm
+from outerloop.evalcache import LOCK_HASH, conflicting_extras, lockfile_hash, seed_dir, warm
 
 
 class _GitHub:
@@ -90,3 +90,41 @@ def test_warm_skips_or_fails_loudly_and_records_nothing(tmp_path: Path, monkeypa
     assert status.startswith("failed: uv sync exited 2") and "resolution failed" in status
     assert not (seed_dir(tmp_path, "o/r") / LOCK_HASH).exists()  # the next tick tries again
     assert not any(p.name.startswith(".o__r.warm-") for p in (tmp_path / "eval-cache").iterdir())
+
+
+def test_warm_leaves_out_extras_declared_to_conflict(tmp_path: Path) -> None:
+    """`uv sync --all-extras` refuses a project whose `[tool.uv] conflicts`
+    names two extras, so the warm failed every tick for such a target. The
+    conflicting extras are left out; the rest still warms."""
+    pyproject = (
+        "[project]\nname='t'\n"
+        "[project.optional-dependencies]\na=['x']\nb=['y']\nc=['z']\n"
+        "[tool.uv]\nconflicts=[[{extra='b'},{extra='a'}],[{group='g1'},{group='g2'}]]\n"
+    )
+    gh, run = _GitHub({**FILES, "pyproject.toml": pyproject}), _Runner()
+    assert warm(tmp_path, "o/r", gh, "main", runner=run, uv="/bin/uv") == "warmed"
+    argv = run.calls[0]["argv"]
+    assert "--all-extras" in argv
+    assert [a for a in argv if a.startswith("--no-extra")] == ["--no-extra=a", "--no-extra=b"]
+    # no conflicts (or an unreadable pyproject): the argv is as before
+    for text in (FILES["pyproject.toml"], "not = [toml"):
+        run = _Runner()
+        warm(
+            tmp_path / text[:3],
+            "o/r",
+            _GitHub({**FILES, "pyproject.toml": text}),
+            "m",
+            runner=run,
+            uv="/bin/uv",
+        )
+        assert not [a for a in run.calls[0]["argv"] if a.startswith("--no-extra")]
+
+
+def test_conflicting_extras_reads_only_the_projects_own_extras() -> None:
+    head = "[project]\nname='My_Proj'\n[tool.uv]\n"
+    assert conflicting_extras(head + "conflicts=[[{extra='a'},{extra=''}]]") == ["a"]
+    scoped = "conflicts=[[{package='other',extra='x'},{package='my-proj',extra='y'}]]"
+    assert conflicting_extras(head + scoped) == ["y"]
+    assert conflicting_extras(head + "conflicts='nope'") == []
+    assert conflicting_extras(head + "conflicts=[['a', 3]]") == []
+    assert conflicting_extras("project = 3\n[tool.uv]\nconflicts=[[{extra='a'}]]") == []

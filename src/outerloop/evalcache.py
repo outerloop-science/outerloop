@@ -9,9 +9,11 @@ from __future__ import annotations
 import hashlib
 import logging
 import os
+import re
 import shutil
 import subprocess
 import tempfile
+import tomllib
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -64,6 +66,38 @@ def lockfile_hash(files: dict[str, str]) -> str:
     return h.hexdigest()
 
 
+def conflicting_extras(pyproject: str) -> list[str]:
+    """The project's own extras named in its `[tool.uv] conflicts`.
+    `--all-extras` cannot install two extras declared to conflict (uv refuses
+    the whole sync), so the warm leaves every one of them out: the seed holds
+    what all jobs share, and a job downloads the side of a conflict it chose.
+    Entries scoped to another workspace package are not the project's extras
+    and are skipped; group conflicts are not handled here."""
+    try:
+        data = tomllib.loads(pyproject)
+        groups = data["tool"]["uv"]["conflicts"]
+        project = str(data.get("project", {}).get("name", ""))
+    except (tomllib.TOMLDecodeError, KeyError, TypeError, AttributeError):
+        return []
+    if not isinstance(groups, list):
+        return []
+
+    def normal(name: str) -> str:
+        return re.sub(r"[-_.]+", "-", name).lower()
+
+    names = {
+        item["extra"]
+        for group in groups
+        if isinstance(group, list)
+        for item in group
+        if isinstance(item, dict)
+        and isinstance(item.get("extra"), str)
+        and item["extra"]
+        and normal(str(item.get("package", project))) == normal(project)
+    }
+    return sorted(names)
+
+
 def warm(
     root: Path,
     target: str,
@@ -77,7 +111,8 @@ def warm(
     """Warm the target's seed from its lockfile at `ref`, when the lockfile
     changed since the last warm. Fetches `pyproject.toml` and `uv.lock` only
     (never the sources), and runs `uv sync --frozen --no-install-project
-    --no-build --all-extras` into a throwaway environment with the seed as
+    --no-build --all-extras` (less any extras declared to conflict) into a
+    throwaway environment with the seed as
     uv's cache. Returns one word on what happened, for the tick's report:
     "warmed", "unchanged", or "skipped: ..." / "failed: ..." with the reason.
     A failure leaves the seed as it was and the hash unrecorded, so the next
@@ -123,6 +158,7 @@ def warm(
             "--no-install-project",
             "--no-build",
             "--all-extras",
+            *(f"--no-extra={name}" for name in conflicting_extras(files["pyproject.toml"])),
             "--python",
             python,
         ]
