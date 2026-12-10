@@ -128,3 +128,18 @@ def test_conflicting_extras_reads_only_the_projects_own_extras() -> None:
     assert conflicting_extras(head + "conflicts='nope'") == []
     assert conflicting_extras(head + "conflicts=[['a', 3]]") == []
     assert conflicting_extras("project = 3\n[tool.uv]\nconflicts=[[{extra='a'}]]") == []
+
+
+def test_a_pathologically_nested_pyproject_warms_without_exclusions(tmp_path: Path) -> None:
+    """tomllib recurses on nesting; a deep pyproject raises RecursionError,
+    which is treated as unreadable (no exclusions), never a crash that
+    leaves a fresh warm directory behind."""
+    deep = "x = " + "[" * 100_000 + "]" * 100_000 + "\n"
+    assert conflicting_extras(deep) == []
+    run = _Runner(returncode=1)
+    status = warm(
+        tmp_path, "o/r", _GitHub({**FILES, "pyproject.toml": deep}), "m", runner=run, uv="/bin/uv"
+    )
+    assert status.startswith("failed:")
+    assert not [a for a in run.calls[0]["argv"] if a.startswith("--no-extra")]
+    assert not list((tmp_path / "eval-cache").glob(".*warm-*"))

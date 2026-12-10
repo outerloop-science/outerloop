@@ -34,7 +34,7 @@ Versions follow [SemVer](https://semver.org).
 
 ### Fixed
 
-- The session brief's weekly line now reads "Attempts left this week after this one: N" and says that the attempt's own budget is available. It read "Runs remaining this week: 0" for an attempt started at the weekly cap, and agents took that as a ban on their own launches: they planned without running anything, and each such attempt still used a weekly slot, so later attempts saw 0 as well. The count and the weekly cap are unchanged.
+- The session brief's weekly line now reads "Attempts left this week after this one: N" and says that this count does not limit the attempt's own launches. It read "Runs remaining this week: 0" for an attempt started at the weekly cap, and agents took that as a ban on their own launches: they planned without running anything, and each such attempt still used a weekly slot, so later attempts saw 0 as well. The count and the weekly cap are unchanged.
 - The eval-cache warm leaves out extras named in the target's `[tool.uv] conflicts`. With `--all-extras` alone, `uv sync` refused such a project on every tick, so its seed never warmed.
 - A new climb without `--base-branch` now uses the repository's default branch instead of `main`. Previously it failed when `main` had no contract. Resumed climbs still use their recorded branch.
 - A Codex login that timed out was killed without the processes it started, so they could keep running (inside its container, too). The login now runs in its own process group, as sessions do. A timeout or an interruption kills the whole group, and a timeout also deletes an `auth.json` the stalled login wrote.

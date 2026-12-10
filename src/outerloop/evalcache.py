@@ -77,7 +77,7 @@ def conflicting_extras(pyproject: str) -> list[str]:
         data = tomllib.loads(pyproject)
         groups = data["tool"]["uv"]["conflicts"]
         project = str(data.get("project", {}).get("name", ""))
-    except (tomllib.TOMLDecodeError, KeyError, TypeError, AttributeError):
+    except (tomllib.TOMLDecodeError, RecursionError, KeyError, TypeError, AttributeError):
         return []
     if not isinstance(groups, list):
         return []
@@ -134,6 +134,8 @@ def warm(
     uv = uv or shutil.which("uv")
     if not uv:
         return "skipped: uv is not on the tick host's PATH"
+    # parsed before the fresh directory exists, so nothing is left behind
+    excluded = conflicting_extras(files["pyproject.toml"])
     # warm into a fresh directory beside the seed and swap it in whole: the
     # seed then holds exactly this lockfile's wheels (nothing accumulates
     # across lockfile changes), and a job copying mid-swap fails its
@@ -158,7 +160,7 @@ def warm(
             "--no-install-project",
             "--no-build",
             "--all-extras",
-            *(f"--no-extra={name}" for name in conflicting_extras(files["pyproject.toml"])),
+            *(f"--no-extra={name}" for name in excluded),
             "--python",
             python,
         ]

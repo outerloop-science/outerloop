@@ -5066,14 +5066,15 @@ def test_brief_budget_comes_from_the_contract_not_the_caller(tmp_path, target_re
     assert "GPU-hours remaining: 0.0" in first
 
 
-def test_attempt_spawned_at_the_weekly_cap_is_told_its_budget_is_available(
+def test_attempt_spawned_at_the_weekly_cap_is_not_told_launches_are_barred(
     tmp_path, target_repo
 ) -> None:
     """With 9 of 10 weekly runs used the spawn gate admits one more attempt,
     and its own record then fills the week. Its brief once read "Runs
     remaining this week: 0", which agents took as a launch ban: they planned,
     launched nothing, and each such attempt held a weekly slot (a stall). The
-    brief now says the attempt's budget is available and 0 attempts follow."""
+    brief now says 0 attempts follow and that the count does not limit this
+    attempt's launches."""
     from outerloop.tick import pick_self_initiated
 
     now = 1_000_000.0
@@ -5112,7 +5113,7 @@ def test_attempt_spawned_at_the_weekly_cap_is_told_its_budget_is_available(
     (brief,) = seen
     budget = brief.split("# Budget", 1)[1].split("\n# ", 1)[0]
     assert "Attempts left this week after this one: 0." in budget
-    assert "this attempt's own budget is available to it" in budget
+    assert "not this attempt's launches" in budget
     assert "Runs remaining" not in budget
     # the week is now full: past the per-benchmark cooldown, the gate still
     # admits nothing more
