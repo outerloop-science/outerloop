@@ -66,6 +66,10 @@ def lockfile_hash(files: dict[str, str]) -> str:
     return h.hexdigest()
 
 
+# a valid extra name (PEP 508/685); anything else never reaches uv's argv
+EXTRA_NAME = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?")
+
+
 def conflicting_extras(pyproject: str) -> list[str]:
     """The project's own extras named in its `[tool.uv] conflicts`.
     `--all-extras` cannot install two extras declared to conflict (uv refuses
@@ -93,7 +97,7 @@ def conflicting_extras(pyproject: str) -> list[str]:
         for item in group
         if isinstance(item, dict)
         and isinstance(item.get("extra"), str)
-        and item["extra"]
+        and EXTRA_NAME.fullmatch(item["extra"])
         and normal(str(item.get("package", project))) == normal(project)
     }
     return sorted(names)
@@ -169,7 +173,7 @@ def warm(
             proc = runner(
                 argv, cwd=tmp, env=env, capture_output=True, text=True, timeout=WARM_TIMEOUT_S
             )
-        except (OSError, subprocess.TimeoutExpired) as exc:
+        except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
             shutil.rmtree(fresh, ignore_errors=True)
             return f"failed: {type(exc).__name__}: {exc}"
     if proc.returncode != 0:

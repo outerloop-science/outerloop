@@ -154,3 +154,20 @@ def test_an_overlong_integer_reads_as_an_unreadable_pyproject(tmp_path: Path) ->
     gh = _GitHub({**FILES, "pyproject.toml": huge})
     assert warm(tmp_path, "o/r", gh, "m", runner=run, uv="/bin/uv") == "warmed"
     assert not list((tmp_path / "eval-cache").glob(".*warm-*"))
+
+
+def test_an_invalid_extra_name_never_reaches_uv(tmp_path: Path) -> None:
+    """An extra with a NUL would make subprocess raise after the fresh warm
+    directory exists; only valid extra names become --no-extra flags."""
+    head = "[project]\nname='t'\n[tool.uv]\n"
+    text = head + "conflicts=[[{extra='a\\u0000b'},{extra='-x'},{extra='ok'}]]\n"
+    assert conflicting_extras(text) == ["ok"]
+
+    def nul_refusing(argv, **kw):
+        if any("\0" in a for a in argv):
+            raise ValueError("embedded null byte")
+        return _Runner()(argv, **kw)
+
+    gh = _GitHub({**FILES, "pyproject.toml": text})
+    assert warm(tmp_path, "o/r", gh, "m", runner=nul_refusing, uv="/bin/uv") == "warmed"
+    assert not list((tmp_path / "eval-cache").glob(".*warm-*"))
