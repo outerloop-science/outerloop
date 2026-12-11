@@ -143,3 +143,14 @@ def test_a_pathologically_nested_pyproject_warms_without_exclusions(tmp_path: Pa
     assert status.startswith("failed:")
     assert not [a for a in run.calls[0]["argv"] if a.startswith("--no-extra")]
     assert not list((tmp_path / "eval-cache").glob(".*warm-*"))
+
+
+def test_an_overlong_integer_reads_as_an_unreadable_pyproject(tmp_path: Path) -> None:
+    """tomllib raises ValueError (not TOMLDecodeError) for an integer past
+    Python's int digit limit; the warm still returns a status."""
+    huge = "x = " + "9" * 5000 + "\n[tool.uv]\nconflicts=[[{extra='a'},{extra='b'}]]\n"
+    assert conflicting_extras(huge) == []
+    run = _Runner()
+    gh = _GitHub({**FILES, "pyproject.toml": huge})
+    assert warm(tmp_path, "o/r", gh, "m", runner=run, uv="/bin/uv") == "warmed"
+    assert not list((tmp_path / "eval-cache").glob(".*warm-*"))

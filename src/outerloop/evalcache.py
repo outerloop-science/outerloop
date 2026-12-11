@@ -77,7 +77,8 @@ def conflicting_extras(pyproject: str) -> list[str]:
         data = tomllib.loads(pyproject)
         groups = data["tool"]["uv"]["conflicts"]
         project = str(data.get("project", {}).get("name", ""))
-    except (tomllib.TOMLDecodeError, RecursionError, KeyError, TypeError, AttributeError):
+    # ValueError covers TOMLDecodeError and an integer past Python's digit limit
+    except (ValueError, RecursionError, KeyError, TypeError, AttributeError):
         return []
     if not isinstance(groups, list):
         return []
