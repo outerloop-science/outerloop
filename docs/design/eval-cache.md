@@ -45,8 +45,10 @@ job, the seed under `<state root>/eval-cache/<target>`.*
 
 - **The kernel warms one cache per target**, `<state root>/eval-cache/<target>`
   on the cluster and `~/.outerloop/eval-cache/<target>` in local mode, by running
-  `uv sync --frozen --no-install-project --no-build` into a throwaway
+  `uv sync --frozen --no-install-project --no-build --all-extras` into a throwaway
   environment on the tick host, with `UV_CACHE_DIR` pointing at that cache.
+  Extras named in the target's `[tool.uv] conflicts` are left out, since uv
+  cannot install both sides of a conflict; a job downloads the side it uses.
   `--no-build` is the trust line: the lockfile is target content, and a source
   distribution's build backend is target code, so the warmer downloads and
   unpacks wheels only and executes nothing of the target's. A lockfile that

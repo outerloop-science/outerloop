@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from types import SimpleNamespace
 
-from outerloop.evalcache import LOCK_HASH, lockfile_hash, seed_dir, warm
+from outerloop.evalcache import LOCK_HASH, conflicting_extras, lockfile_hash, seed_dir, warm
 
 
 class _GitHub:
@@ -90,3 +90,84 @@ def test_warm_skips_or_fails_loudly_and_records_nothing(tmp_path: Path, monkeypa
     assert status.startswith("failed: uv sync exited 2") and "resolution failed" in status
     assert not (seed_dir(tmp_path, "o/r") / LOCK_HASH).exists()  # the next tick tries again
     assert not any(p.name.startswith(".o__r.warm-") for p in (tmp_path / "eval-cache").iterdir())
+
+
+def test_warm_leaves_out_extras_declared_to_conflict(tmp_path: Path) -> None:
+    """`uv sync --all-extras` refuses a project whose `[tool.uv] conflicts`
+    names two extras, so the warm failed every tick for such a target. The
+    conflicting extras are left out; the rest still warms."""
+    pyproject = (
+        "[project]\nname='t'\n"
+        "[project.optional-dependencies]\na=['x']\nb=['y']\nc=['z']\n"
+        "[tool.uv]\nconflicts=[[{extra='b'},{extra='a'}],[{group='g1'},{group='g2'}]]\n"
+    )
+    gh, run = _GitHub({**FILES, "pyproject.toml": pyproject}), _Runner()
+    assert warm(tmp_path, "o/r", gh, "main", runner=run, uv="/bin/uv") == "warmed"
+    argv = run.calls[0]["argv"]
+    assert "--all-extras" in argv
+    assert [a for a in argv if a.startswith("--no-extra")] == ["--no-extra=a", "--no-extra=b"]
+    # no conflicts (or an unreadable pyproject): the argv is as before
+    for text in (FILES["pyproject.toml"], "not = [toml"):
+        run = _Runner()
+        warm(
+            tmp_path / text[:3],
+            "o/r",
+            _GitHub({**FILES, "pyproject.toml": text}),
+            "m",
+            runner=run,
+            uv="/bin/uv",
+        )
+        assert not [a for a in run.calls[0]["argv"] if a.startswith("--no-extra")]
+
+
+def test_conflicting_extras_reads_only_the_projects_own_extras() -> None:
+    head = "[project]\nname='My_Proj'\n[tool.uv]\n"
+    assert conflicting_extras(head + "conflicts=[[{extra='a'},{extra=''}]]") == ["a"]
+    scoped = "conflicts=[[{package='other',extra='x'},{package='my-proj',extra='y'}]]"
+    assert conflicting_extras(head + scoped) == ["y"]
+    assert conflicting_extras(head + "conflicts='nope'") == []
+    assert conflicting_extras(head + "conflicts=[['a', 3]]") == []
+    assert conflicting_extras("project = 3\n[tool.uv]\nconflicts=[[{extra='a'}]]") == []
+
+
+def test_a_pathologically_nested_pyproject_warms_without_exclusions(tmp_path: Path) -> None:
+    """tomllib recurses on nesting; a deep pyproject raises RecursionError,
+    which is treated as unreadable (no exclusions), never a crash that
+    leaves a fresh warm directory behind."""
+    deep = "x = " + "[" * 100_000 + "]" * 100_000 + "\n"
+    assert conflicting_extras(deep) == []
+    run = _Runner(returncode=1)
+    status = warm(
+        tmp_path, "o/r", _GitHub({**FILES, "pyproject.toml": deep}), "m", runner=run, uv="/bin/uv"
+    )
+    assert status.startswith("failed:")
+    assert not [a for a in run.calls[0]["argv"] if a.startswith("--no-extra")]
+    assert not list((tmp_path / "eval-cache").glob(".*warm-*"))
+
+
+def test_an_overlong_integer_reads_as_an_unreadable_pyproject(tmp_path: Path) -> None:
+    """tomllib raises ValueError (not TOMLDecodeError) for an integer past
+    Python's int digit limit; the warm still returns a status."""
+    huge = "x = " + "9" * 5000 + "\n[tool.uv]\nconflicts=[[{extra='a'},{extra='b'}]]\n"
+    assert conflicting_extras(huge) == []
+    run = _Runner()
+    gh = _GitHub({**FILES, "pyproject.toml": huge})
+    assert warm(tmp_path, "o/r", gh, "m", runner=run, uv="/bin/uv") == "warmed"
+    assert not list((tmp_path / "eval-cache").glob(".*warm-*"))
+
+
+def test_an_invalid_extra_name_never_reaches_uv(tmp_path: Path) -> None:
+    """An extra with a NUL would make subprocess raise after the fresh warm
+    directory exists; only valid extra names become --no-extra flags."""
+    head = "[project]\nname='t'\n[tool.uv]\n"
+    text = head + "conflicts=[[{extra='a\\u0000b'},{extra='-x'},{extra='ok'}]]\n"
+    assert conflicting_extras(text) == ["ok"]
+
+    def nul_refusing(argv, **kw):
+        if any("\0" in a for a in argv):
+            raise ValueError("embedded null byte")
+        return _Runner()(argv, **kw)
+
+    gh = _GitHub({**FILES, "pyproject.toml": text})
+    assert warm(tmp_path, "o/r", gh, "m", runner=nul_refusing, uv="/bin/uv") == "warmed"
+    assert not list((tmp_path / "eval-cache").glob(".*warm-*"))

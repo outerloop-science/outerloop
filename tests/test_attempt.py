@@ -5061,9 +5061,64 @@ def test_brief_budget_comes_from_the_contract_not_the_caller(tmp_path, target_re
     # brief renders, so the first run sees 9 left. tsp is a CPU benchmark
     # (gpus 0), so its GPU pool honestly reads 0.0 — the per-run pool
     # renders only for GPU benchmarks, same rule as the wake path.
-    assert "Runs remaining this week: 9" in first
-    assert "Runs remaining this week: 8" in second
+    assert "Attempts left this week after this one: 9." in first
+    assert "Attempts left this week after this one: 8." in second
     assert "GPU-hours remaining: 0.0" in first
+
+
+def test_attempt_spawned_at_the_weekly_cap_is_not_told_launches_are_barred(
+    tmp_path, target_repo
+) -> None:
+    """With 9 of 10 weekly runs used the spawn gate admits one more attempt,
+    and its own record then fills the week. Its brief once read "Runs
+    remaining this week: 0", which agents took as a launch ban: they planned,
+    launched nothing, and each such attempt held a weekly slot (a stall). The
+    brief now says 0 attempts follow and that the count does not limit this
+    attempt's launches."""
+    from outerloop.tick import pick_self_initiated
+
+    now = 1_000_000.0
+    state = tmp_path / "state"
+    for i in range(9):
+        save_record(
+            state,
+            RunRecord(
+                run_id=f"tsp-old-{i}",
+                target="org/pilot",
+                task_title="t",
+                state="ended",
+                ending="negative-result",
+                benchmark="tsp",
+                created=now - 2 * 24 * 3600,
+                updated=now - 2 * 24 * 3600,
+            ),
+            now - 2 * 24 * 3600,
+        )
+    contract = load_contract(CONTRACT, "org/pilot")
+    from outerloop.runstate import list_runs
+
+    assert pick_self_initiated(list_runs(state), contract, "org/pilot", now) == "tsp"
+    capture, seen = _brief_capture()
+    with _queued_local([13.876, 14.5]):
+        live_attempt(
+            config=RunConfig(target="org/pilot", benchmark="tsp"),
+            run_root=state,
+            run_id="tsp-at-cap",
+            harness=capture(edits={}),
+            github=FakeGitHub(),  # type: ignore[arg-type]
+            bot_auth=NoAuth(),
+            now=now,
+            created="2026-08-06T00:00:00Z",
+        )
+    (brief,) = seen
+    budget = brief.split("# Budget", 1)[1].split("\n# ", 1)[0]
+    assert "Attempts left this week after this one: 0." in budget
+    assert "not this attempt's launches" in budget
+    assert "Runs remaining" not in budget
+    # the week is now full: past the per-benchmark cooldown, the gate still
+    # admits nothing more
+    later = now + 7 * 3600
+    assert pick_self_initiated(list_runs(state), contract, "org/pilot", later) is None
 
 
 def test_gpu_benchmark_brief_shows_the_per_run_pool(tmp_path, monkeypatch) -> None:
