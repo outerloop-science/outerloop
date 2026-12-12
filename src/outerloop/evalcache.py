@@ -6,6 +6,7 @@ target's ever runs here), and a job's copy is its own from the first byte."""
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import logging
 import os
@@ -22,6 +23,7 @@ log = logging.getLogger(__name__)
 
 SEED_DIR = "eval-cache"
 LOCK_HASH = ".lockfile-sha256"
+FAILED_LOCK_HASH = "failed-lockfile-sha256"
 # what uv sync needs to resolve a locked project without its sources
 WARM_FILES = ("pyproject.toml", "uv.lock")
 # the interpreter the eval jobs run under (the agent image's); wheels are
@@ -120,8 +122,7 @@ def warm(
     throwaway environment with the seed as
     uv's cache. Returns one word on what happened, for the tick's report:
     "warmed", "unchanged", or "skipped: ..." / "failed: ..." with the reason.
-    A failure leaves the seed as it was and the hash unrecorded, so the next
-    tick tries again."""
+    A failure leaves the seed as it was and is retried when the hash changes."""
     files: dict[str, str] = {}
     for name in WARM_FILES:
         text = github.get_file_content(target, name, ref)
@@ -134,8 +135,26 @@ def warm(
     try:
         if marker.read_text().strip() == digest:
             return "unchanged"
-    except OSError:
+    except (OSError, ValueError):
         pass
+    failed_marker = seed.parent / f".{seed.name}.{FAILED_LOCK_HASH}"
+    try:
+        if failed_marker.read_text().strip() == digest:
+            return "unchanged"
+    except (OSError, ValueError):
+        pass
+
+    def failed(reason: str) -> str:
+        shutil.rmtree(fresh, ignore_errors=True)
+        try:
+            failed_marker.write_text(digest)
+        except OSError:
+            return f"failed: {reason}"
+        return (
+            f"failed: {reason}; not retried until the lockfile changes "
+            f"(remove {failed_marker} to retry)"
+        )
+
     uv = uv or shutil.which("uv")
     if not uv:
         return "skipped: uv is not on the tick host's PATH"
@@ -174,12 +193,10 @@ def warm(
                 argv, cwd=tmp, env=env, capture_output=True, text=True, timeout=WARM_TIMEOUT_S
             )
         except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
-            shutil.rmtree(fresh, ignore_errors=True)
-            return f"failed: {type(exc).__name__}: {exc}"
+            return failed(f"{type(exc).__name__}: {exc}")
     if proc.returncode != 0:
-        shutil.rmtree(fresh, ignore_errors=True)
         tail = (proc.stderr or "").strip().splitlines()[-3:]
-        return f"failed: uv sync exited {proc.returncode}: {' | '.join(tail)}"
+        return failed(f"uv sync exited {proc.returncode}: {' | '.join(tail)}")
     (fresh / LOCK_HASH).write_text(digest)
     old = seed.parent / f".{seed.name}.old"
     shutil.rmtree(old, ignore_errors=True)
@@ -187,4 +204,6 @@ def warm(
         os.replace(seed, old)
     os.replace(fresh, seed)
     shutil.rmtree(old, ignore_errors=True)
+    with contextlib.suppress(OSError):
+        failed_marker.unlink(missing_ok=True)
     return "warmed"

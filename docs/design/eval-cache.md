@@ -54,8 +54,11 @@ job, the seed under `<state root>/eval-cache/<target>`.*
   unpacks wheels only and executes nothing of the target's. A lockfile that
   needs a build is not warmed (logged once per lockfile hash) and its jobs
   install as today. The warm runs when the target's lockfile hash changes and
-  at most once per tick; the hash is recorded beside the cache. A failed warm
-  is logged and the cache stays as it was.
+  at most once per tick. The hash of a warmed lockfile is kept in the cache,
+  and a failed one beside it, outside what jobs copy. A failed warm leaves the
+  cache as it was. A new lockfile hash retries the warm. Remove
+  `<state root>/eval-cache/.<owner>__<repo>.failed-lockfile-sha256` to force a
+  retry. The marker uses the seed directory name, with `/` replaced by `__`.
 - **Each job seeds its private cache from it by copy**, in the job script,
   outside the jail, before `uv` runs: the seed's *contents* are copied into
   the job's `$SCRATCH/cache` (`cp -a seed/. "$SCRATCH/cache"/`, the layout uv
