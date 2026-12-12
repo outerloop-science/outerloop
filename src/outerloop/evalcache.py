@@ -14,6 +14,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 import tomllib
 from collections.abc import Callable
 from pathlib import Path
@@ -30,6 +31,8 @@ WARM_FILES = ("pyproject.toml", "uv.lock")
 # picked for it, and the tick host's uv fetches it when it has none
 EVAL_PYTHON = "3.12"
 WARM_TIMEOUT_S = 30 * 60
+# retry failed lockfiles after one day
+FAILED_RETRY_S = 24 * 3600
 # what uv needs to download wheels and nothing more: the tick host's
 # environment holds credentials (token providers, key paths) that an
 # uncontained download process has no business seeing
@@ -122,7 +125,8 @@ def warm(
     throwaway environment with the seed as
     uv's cache. Returns one word on what happened, for the tick's report:
     "warmed", "unchanged", or "skipped: ..." / "failed: ..." with the reason.
-    A failure leaves the seed as it was and is retried when the hash changes."""
+    A failure leaves the seed as it was and is retried when the hash changes
+    or after a day."""
     files: dict[str, str] = {}
     for name in WARM_FILES:
         text = github.get_file_content(target, name, ref)
@@ -139,7 +143,10 @@ def warm(
         pass
     failed_marker = seed.parent / f".{seed.name}.{FAILED_LOCK_HASH}"
     try:
-        if failed_marker.read_text().strip() == digest:
+        if (
+            failed_marker.read_text().strip() == digest
+            and failed_marker.stat().st_mtime > time.time() - FAILED_RETRY_S
+        ):
             return "unchanged"
     except (OSError, ValueError):
         pass
@@ -151,8 +158,8 @@ def warm(
         except OSError:
             return f"failed: {reason}"
         return (
-            f"failed: {reason}; not retried until the lockfile changes "
-            f"(remove {failed_marker} to retry)"
+            f"failed: {reason}; retried in {FAILED_RETRY_S // 3600} h or when the lockfile changes "
+            f"(remove {failed_marker} to retry now)"
         )
 
     uv = uv or shutil.which("uv")

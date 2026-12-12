@@ -52,11 +52,13 @@ job, the seed under `<state root>/eval-cache/<target>`.*
   `--no-build` is the trust line: the lockfile is target content, and a source
   distribution's build backend is target code, so the warmer downloads and
   unpacks wheels only and executes nothing of the target's. A lockfile that
-  needs a build is not warmed (logged once per lockfile hash) and its jobs
+  needs a build is not warmed and its jobs
   install as today. The warm runs when the target's lockfile hash changes and
   at most once per tick. The hash of a warmed lockfile is kept in the cache,
   and a failed one beside it, outside what jobs copy. A failed warm leaves the
-  cache as it was. A new lockfile hash retries the warm. Remove
+  cache as it was. A failed hash is retried after a day or when the lockfile
+  changes, so a deterministic failure logs once a day and a transient one heals
+  by itself. Remove
   `<state root>/eval-cache/.<owner>__<repo>.failed-lockfile-sha256` to force a
   retry. The marker uses the seed directory name, with `/` replaced by `__`.
 - **Each job seeds its private cache from it by copy**, in the job script,

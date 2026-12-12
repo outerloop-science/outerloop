@@ -8,7 +8,7 @@ Versions follow [SemVer](https://semver.org).
 
 ### Upgrading
 
-- Older kernels ignore `<state root>/eval-cache/.<owner>__<repo>.failed-lockfile-sha256`, and a cache directory without it behaves as before. Deleting it makes the next tick retry the same lockfile.
+- Delete `<state root>/eval-cache/.<owner>__<repo>.failed-lockfile-sha256` to force an eval-cache retry.
 
 - Existing contracts and cached measurements stay compatible, but older kernels reject a contract that declares `environment`: upgrade the kernel before adding it.
 
@@ -36,7 +36,7 @@ Versions follow [SemVer](https://semver.org).
 
 ### Fixed
 
-- A lockfile the eval-cache warm could not install, such as one naming a package with no wheel, previously ran a full `uv sync` and logged the same failure every tick. The failed lockfile hash is now recorded and the failure logged once; a changed lockfile retries, and the existing seed stays.
+- A lockfile the eval-cache warm could not install, such as one naming a package with no wheel, previously ran a full `uv sync` and logged the same failure every tick. The failure is now logged once and retried after a day or when the lockfile changes; the existing seed stays.
 - The session brief's weekly line now reads "Attempts left this week after this one: N" and says that this count does not limit the attempt's own launches. It read "Runs remaining this week: 0" for an attempt started at the weekly cap, and agents took that as a ban on their own launches: they planned without running anything, and each such attempt still used a weekly slot, so later attempts saw 0 as well. The count and the weekly cap are unchanged.
 - The eval-cache warm leaves out extras named in the target's `[tool.uv] conflicts`. With `--all-extras` alone, `uv sync` refused such a project on every tick, so its seed never warmed.
 - A new climb without `--base-branch` now uses the repository's default branch instead of `main`. Previously it failed when `main` had no contract. Resumed climbs still use their recorded branch.
