@@ -2,10 +2,20 @@
 
 from __future__ import annotations
 
+import os
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
-from outerloop.evalcache import LOCK_HASH, conflicting_extras, lockfile_hash, seed_dir, warm
+from outerloop.evalcache import (
+    FAILED_LOCK_HASH,
+    FAILED_RETRY_S,
+    LOCK_HASH,
+    conflicting_extras,
+    lockfile_hash,
+    seed_dir,
+    warm,
+)
 
 
 class _GitHub:
@@ -78,18 +88,64 @@ def test_warm_is_a_no_op_until_the_lockfile_changes(tmp_path: Path) -> None:
     assert (seed_dir(tmp_path, "o/r") / LOCK_HASH).read_text() == lockfile_hash(changed)
 
 
-def test_warm_skips_or_fails_loudly_and_records_nothing(tmp_path: Path, monkeypatch) -> None:
+def test_warm_skips_or_fails_loudly_and_records_failure(tmp_path: Path, monkeypatch) -> None:
     run = _Runner()
     status = warm(tmp_path, "o/r", _GitHub({"pyproject.toml": "x"}), "main", runner=run)
     assert status.startswith("skipped: no uv.lock") and run.calls == []
     monkeypatch.setattr("outerloop.evalcache.shutil.which", lambda name: None)
     status = warm(tmp_path, "o/r", _GitHub(dict(FILES)), "main", runner=run)
     assert status.startswith("skipped: uv is not") and run.calls == []
+    assert not (tmp_path / "eval-cache").exists()
     failing = _Runner(returncode=2)
     status = warm(tmp_path, "o/r", _GitHub(dict(FILES)), "main", runner=failing, uv="/bin/uv")
     assert status.startswith("failed: uv sync exited 2") and "resolution failed" in status
-    assert not (seed_dir(tmp_path, "o/r") / LOCK_HASH).exists()  # the next tick tries again
+    marker = tmp_path / "eval-cache" / f".o__r.{FAILED_LOCK_HASH}"
+    assert f"retried in 24 h or when the lockfile changes (remove {marker} to retry now)" in status
+    assert not (seed_dir(tmp_path, "o/r") / LOCK_HASH).exists()
+    assert (tmp_path / "eval-cache" / f".o__r.{FAILED_LOCK_HASH}").read_text() == lockfile_hash(
+        FILES
+    )
     assert not any(p.name.startswith(".o__r.warm-") for p in (tmp_path / "eval-cache").iterdir())
+
+
+def test_failed_warm_runs_once_per_hash_and_retries_on_change(tmp_path: Path) -> None:
+    gh, run = _GitHub(dict(FILES)), _Runner(returncode=2)
+    assert warm(tmp_path, "o/r", gh, "main", runner=run, uv="uv").startswith("failed:")
+    assert warm(tmp_path, "o/r", gh, "main", runner=run, uv="uv") == "unchanged"
+    assert len(run.calls) == 1
+    gh.files["uv.lock"] = "version = 2\n"
+    assert warm(tmp_path, "o/r", gh, "main", runner=run, uv="uv").startswith("failed:")
+    assert len(run.calls) == 2
+    gh.files["uv.lock"] = "version = 3\n"
+    run.returncode = 0
+    assert warm(tmp_path, "o/r", gh, "main", runner=run, uv="uv") == "warmed"
+    assert [p.name for p in seed_dir(tmp_path, "o/r").parent.iterdir()] == ["o__r"]
+
+
+def test_failed_warm_retries_after_a_day(tmp_path: Path) -> None:
+    gh, run = _GitHub(dict(FILES)), _Runner(returncode=2)
+    assert warm(tmp_path, "o/r", gh, "main", runner=run, uv="uv").startswith("failed:")
+    seed = seed_dir(tmp_path, "o/r")
+    marker = seed.parent / f".{seed.name}.{FAILED_LOCK_HASH}"
+    old = time.time() - FAILED_RETRY_S - 60
+    os.utime(marker, (old, old))
+    assert warm(tmp_path, "o/r", gh, "main", runner=run, uv="uv").startswith("failed:")
+    assert len(run.calls) == 2
+    assert marker.read_text() == lockfile_hash(FILES)
+    assert marker.stat().st_mtime > old
+
+
+def test_failure_preserves_existing_seed(tmp_path: Path) -> None:
+    gh, run = _GitHub(dict(FILES)), _Runner()
+    assert warm(tmp_path, "o/r", gh, "main", runner=run, uv="uv") == "warmed"
+    seed = seed_dir(tmp_path, "o/r")
+    (seed / "wheel").write_bytes(b"wheel data\x00")
+    before = {p.name: p.read_bytes() for p in seed.iterdir()}
+    gh.files["uv.lock"] = "version = 2\n"
+    run.returncode = 2
+    assert warm(tmp_path, "o/r", gh, "main", runner=run, uv="uv").startswith("failed:")
+    assert {p.name: p.read_bytes() for p in seed.iterdir()} == before
+    assert (seed.parent / f".{seed.name}.{FAILED_LOCK_HASH}").exists()
 
 
 def test_warm_leaves_out_extras_declared_to_conflict(tmp_path: Path) -> None:
