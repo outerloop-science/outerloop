@@ -10,13 +10,15 @@ Versions follow [SemVer](https://semver.org).
 
 - Delete `<state root>/eval-cache/.<owner>__<repo>.failed-lockfile-sha256` to force an eval-cache retry.
 
-- Existing contracts and cached measurements stay compatible, but older kernels reject a contract that declares `environment`: upgrade the kernel before adding it.
+- Existing contracts and cached measurements stay compatible, but older kernels reject a contract that declares `environment` or `study`: upgrade the kernel before adding either. Before rolling back past a release with `study` enabled, drain active or parked study runs first so an older kernel does not route a study wake to the climb benchmark path.
 
 - The reusable review, summary and maintenance workflows now default to the codex backend. A caller that relied on the old `claude` default must now set `backend: claude`; otherwise its reviews post a could-not-run stub until an `openai_reviewer_key` secret is passed.
 - The sweep no longer moves pre-0.2.0 record fields into the inbox. Before upgrading, check that no active (not ended) run record carries `last_comment_id`, `last_review_id`, `last_review_comment_id` or `panel_wake_text`; if one does, run non-dry sweeps on 0.6.0 until those keys are gone, or its pending panel text and GitHub comment positions are lost. Ended records need nothing. Records keep these keys no longer: the next save drops them.
 - `OUTERLOOP_CONTAINER_RUNTIME=enroot` is understood only from this release. An older kernel ignores it and uses Apptainer, so before rolling back past it switch the setting back to Apptainer (or clear it) and point `OUTERLOOP_IMAGE` back at the `.sif` (or rerun `outerloop init`); otherwise the rolled-back kernel runs on a runtime that may be absent and hands the `.sqsh` to Apptainer.
 
 ### Added
+
+- Generic `study` role for multi-task and full-budget scientific validation, ablations, gated model revisions, and report PRs without a `min_delta` improvement threshold. Contracts opt in via an optional `study:` block (`scope`, `budgets`, `report`, `context_feeds`, `trigger`). Study pull requests are always manual-merge, even when `merge: auto` is configured. Base-ref `context_feeds` (e.g. `reports/README.md`) are read via git objects (symlinks refused, size-capped) and injected into both `author` and `study` briefs. Adds `outerloop study` CLI, `study_spec` role manifest, and tick intake (`service_study`) respecting `max_active_studies`.
 
 - `environment.container` selects a digest-pinned target image for evals and launches while sessions retain the deployment image.
 

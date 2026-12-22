@@ -35,7 +35,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
 
-from outerloop.contract import CONTRACT_NAME, find_contract, read_guidance
+from outerloop.contract import CONTRACT_NAME, find_contract, read_context_feeds, read_guidance
 from outerloop.forge import BODY_EDIT_MARKER as _BODY_EDIT_MARKER
 from outerloop.forge import body_with_addendum, candidate_row_body
 from outerloop.markers import with_kernel_marker
@@ -1931,6 +1931,17 @@ def contract_at(ws: Any, sha: str) -> str:
     return found[1]
 
 
+def _blob_at(ws: Any, sha: str, name: str) -> str | None:
+    """Read a regular-file blob at `sha` via git objects; refuses symlinks."""
+    try:
+        meta = ws.git("ls-tree", sha, "--", name).split()
+        if not meta or meta[0] not in ("100644", "100755"):
+            return None
+        return ws.git("show", f"{sha}:{name}")
+    except GitError:
+        return None
+
+
 def guidance_at(ws: Any, sha: str, mode: str) -> tuple[str, str]:
     """The target's guidance texts at `sha` via Workspace.git — the same git
     objects `contract_at` reads the contract from (a wake reads guidance at
@@ -1940,15 +1951,15 @@ def guidance_at(ws: Any, sha: str, mode: str) -> tuple[str, str]:
     cannot read outside the repo or into `.outerloop/`; it is refused as
     empty guidance, like a missing path."""
 
-    def read(name: str) -> str | None:
-        try:
-            # ls-tree names the MODE first: only a regular file is read — a
-            # path through a symlinked directory never resolves in the tree
-            meta = ws.git("ls-tree", sha, "--", name).split()
-            if not meta or meta[0] not in ("100644", "100755"):
-                return None
-            return ws.git("show", f"{sha}:{name}")
-        except GitError:
-            return None
+    return read_guidance(lambda name: _blob_at(ws, sha, name), mode)
 
-    return read_guidance(read, mode)
+
+def context_feeds_at(ws: Any, sha: str, paths: Sequence[str]) -> tuple[tuple[str, str], ...]:
+    """Read base-ref context feed blobs at `sha` via Workspace.git.
+
+    Uses the exact same git-object reader as `guidance_at`: never reads the
+    working tree, refuses symlink blobs (mode 120000) and symlinked parent
+    directories, and enforces per-file and total size caps."""
+    if not paths:
+        return ()
+    return read_context_feeds(lambda name: _blob_at(ws, sha, name), paths)

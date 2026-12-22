@@ -27,6 +27,7 @@ uv run python -m outerloop.contract_cli .outerloop.yaml
 | [`channels`](#channels) | kernel-mediated sharing between agents | all on |
 | [`suite`](#suite) | one aggregate target across benchmarks | none |
 | [`steward`](#steward) | a separate maintenance lane's paths | none |
+| [`study`](#study) | scientific study scope, budgets, reports and context feeds | none |
 | [`merge`](#merge) | manual or automatic PR merging | `manual` |
 | [`guidance`](#guidance) | the research-taste text pack | `default` |
 
@@ -127,6 +128,17 @@ solver's paths, the record ledger or any forbidden path. See
 
 - Type: object
 - Default: none (no steward lane)
+
+### `study`
+
+An optional scientific study lane that runs multi-task or full-budget
+validation, ablations, optional gated model revisions and honest reports
+without a `min_delta` improvement gate. Study pull requests are always
+manual-merge, even when `merge: auto` is set. See
+[the study fields](#study-fields).
+
+- Type: object
+- Default: none (study lane disabled)
 
 ### `merge`
 
@@ -540,6 +552,70 @@ reference data. The steward's paths must not overlap the solver's
 
 - Type: list of repo-relative paths
 - Constraint: required, at least 1 entry
+
+## Study fields
+
+### `scope.allowed`
+
+Paths the study role may edit (for example, `reports/` plus solver or config
+paths so a study can revise model code behind new flags while keeping
+baselines untouched). Rejects escapes, globs, `.git/`, `.outerloop/`,
+always-forbidden paths and the record ledger (`BENCHMARKS.md`,
+`results/leader.json`). Unlike `steward`, may overlap solver `scope.allowed`.
+
+- Type: list of repo-relative paths
+- Constraint: required, at least 1 entry
+
+### `budgets`
+
+Compute and concurrency caps for study runs.
+
+- `gpu_hours_per_run`: number between 0 and 1000, default `0` (independent
+  owner-declared per-study cap; strict unless `review_topup` is set)
+- `runs_per_week`: optional positive integer; defaults to and is clamped at
+  `budgets.runs_per_week`
+- `review_topup`: optional review top-up block (`launches`, `sleeps`, `gpu_hours`),
+  default none (no extra budget added on PR review unless opted in)
+- `max_concurrent_gpus`: integer, at least 1, default unset
+- `max_active_studies`: integer, between 1 and 8, default `1` (counts active
+  running or sleeping studies; open study PRs waiting on a human do not hold a slot)
+- `gpus`: integer, between 0 and 8, default `0`
+- `nodes`: integer, between 1 and 64, default `1`
+- `depth_k`: integer, between 0 and 16, default `10`
+- `sleep_k`: integer, between 1 and 32, default `20`
+- `session_max_turns`, `session_minutes`, `attempt_job_minutes`: optional
+  positive integers, clamped by orchestrator ceilings
+
+### `report`
+
+Report deliverable checks enforced before opening a study pull request. Every
+required path and `index_file` must be covered by `study.scope.allowed`.
+
+- `required_files`: list of repo-relative paths (supports `<study>` slug
+  substitution, e.g. `reports/<study>/README.md`), default empty
+- `index_file`: optional repo-relative index path (e.g. `reports/README.md`)
+  that must be updated by the study
+- `verify_command`: optional shell command run orchestrator-side in the
+  deployment container/sandbox after the session (exit 0 required)
+
+### `context_feeds`
+
+Optional list of repo-relative read-only files (e.g. `reports/README.md`)
+read from the base-ref git object (never the working tree, symlinks refused,
+size-capped) and injected into both `author` and `study` session briefs when
+`channels.shared_reports` is enabled. Because feeds are read-only base-ref
+blobs, trusted paths such as `.github/` or the roadmap are permitted, while
+`.outerloop/`, `.git/`, and line memory are rejected. Missing files are
+skipped cleanly.
+
+- Type: list of repo-relative paths
+- Default: empty
+
+### `trigger`
+
+How study work orders are routed.
+
+- `issue_label`: string label matching study issues, default `outerloop:study`
 
 ## Channels fields
 

@@ -10,8 +10,10 @@ from pathlib import Path
 
 from outerloop import syscall_cli
 from outerloop.brief import BriefInputs, BudgetState, Task, build_brief, render
+from outerloop.contract import load_contract
 from outerloop.inbox import Message, base_moved_text, budgets_line, render_inbox, sibling_note
 from outerloop.orchestrator import _render_author_inbox
+from outerloop.study import study_brief
 from outerloop.syscall import tool_update_note
 
 
@@ -180,6 +182,9 @@ def inventory() -> list[Entry]:
         memory="Compare the two methods.",
         line_divergence="1 file changed",
         guidance="Prefer small experiments.",
+        context_feeds=(
+            ("reports/README.md", "| study | outcome |\n| --- | --- |\n| s1 | mixed |"),
+        ),
     )
     entries = []
     for name, sample in (
@@ -200,6 +205,40 @@ def inventory() -> list[Entry]:
         ),
     ):
         entries.append(Entry(f"brief:{name}", render(build_brief(sample, "2026-01-01T00:00:00Z"))))
+    study_contract_text = (
+        "benchmarks:\n"
+        "  - name: search\n"
+        "    command: 'uv run python -m bench.eval'\n"
+        "    metric: score\n"
+        "    direction: max\n"
+        "budgets: {gpu_hours_per_run: 0, runs_per_week: 4}\n"
+        "scope: {allowed: [src/]}\n"
+        "roadmap: docs/roadmap.md\n"
+        "study:\n"
+        "  scope: {allowed: [src/, reports/]}\n"
+        "  report:\n"
+        "    required_files: [reports/<study>/README.md]\n"
+        "    index_file: reports/README.md\n"
+        "    verify_command: uv run python -m bench.verify\n"
+        "  context_feeds: [reports/README.md]\n"
+    )
+    entries.append(
+        Entry(
+            "brief:study",
+            study_brief(
+                study_contract_text,
+                load_contract(study_contract_text, "owner/repo"),
+                "Compare two methods across tasks and report findings.",
+                "issue-1-compare",
+                context_feeds=(("reports/README.md", "| study | outcome |"),),
+                guidance="Prefer small experiments.",
+                syscalls=True,
+                launch_budget=4,
+                sleep_budget=6,
+                gpu_hour_budget=8.0,
+            ),
+        )
+    )
     entries.append(Entry("verb:syscall --help", syscall_cli.build_parser().format_help()))
     entries.extend(
         Entry(f"verb:{name} --help", parser.format_help())

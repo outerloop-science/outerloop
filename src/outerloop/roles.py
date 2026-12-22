@@ -214,6 +214,53 @@ def steward_spec(
     )
 
 
+def study_spec(
+    *,
+    environment: Environment = "apptainer",
+    max_turns: int = 120,
+    walltime_s: int = 5400,
+    scope: tuple[str, ...] = (),
+) -> RoleSpec:
+    """The scientific study role as an editing agent session.
+
+    Runs multi-task or full-budget paired evaluations, aggregates deterministic
+    result tables, diagnoses failures, optionally revises model or config code
+    behind new flags (leaving baselines untouched and runnable), re-evaluates,
+    and writes an honest report covering positive, mixed, or negative findings.
+    No output_schema: the artifact is the workspace diff (reports plus any
+    gated model revisions), verified by scope checks, required report files,
+    optional orchestrator-side verification command, and optional panel review.
+    Study PRs are always manual-merge.
+    """
+    return RoleSpec(
+        name="study",
+        instructions=(
+            "Conduct a focused, iterative scientific study on the pre-vetted "
+            "idea in your work order within the contract's study scope: run "
+            "paired multi-task, hyperparameter, ablation, or full-budget "
+            "sweeps via the repository's benchmark commands, build "
+            "deterministic summary tables, inspect diagnostics, and if claims "
+            "weaken at scale revise model or config code behind new flags "
+            "while keeping baselines bit-identical and runnable. Stay focused "
+            "on the requested study rather than proposing unrelated new ideas, "
+            "and report positive, mixed, and negative findings honestly."
+        ),
+        key="author",
+        tools=_AUTHOR_TOOLS,
+        execution=Execution(environment=environment, can_execute=True),
+        budget=SessionBudget(max_turns=max_turns, walltime_s=walltime_s),
+        skills=(
+            "kernel-primer",
+            "plain-style",
+            "hypothesis-discipline",
+            "honest-method",
+            "experiment-lifecycle",
+            "research-report",
+        ),
+        scope=tuple(scope),
+    )
+
+
 def verify_result_from_role(result: RoleResult) -> ReviewResult | None:
     """The verifier result-policy: turn a role run into a postable ReviewResult
     (categories included), or None when the session produced no verdict —

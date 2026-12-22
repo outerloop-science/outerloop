@@ -1230,13 +1230,24 @@ def collect_status(
         stated = str(stage.get("hypothesis") or "").strip()[:MAX_HYPOTHESIS_CHARS]
         hyp = stated or report_hypothesis(note)
         exp_done, exp_total, exp_minutes = _experiment_progress(root, record)
-        depth_k, sleep_k, bench_minutes = budgets.get(record.benchmark, (None, None, 0))
-        gpu_ceiling = gpu_budget
-        if topup is not None and (record.stage or {}).get("review_topup"):
+        from outerloop.study import is_study_record
+
+        study_cfg = getattr(contract, "study", None)
+        if is_study_record(record) and study_cfg is not None:
+            depth_k = study_cfg.budgets.depth_k
+            sleep_k = study_cfg.budgets.sleep_k
+            bench_minutes = 0
+            gpu_ceiling = study_cfg.budgets.gpu_hours_per_run
+            run_topup = study_cfg.budgets.review_topup
+        else:
+            depth_k, sleep_k, bench_minutes = budgets.get(record.benchmark, (None, None, 0))
+            gpu_ceiling = gpu_budget
+            run_topup = topup
+        if run_topup is not None and (record.stage or {}).get("review_topup"):
             # the review top-up raised this run's ceilings when its PR opened
-            depth_k = None if depth_k is None else depth_k + topup.launches
-            sleep_k = None if sleep_k is None else sleep_k + topup.sleeps
-            gpu_ceiling = None if gpu_budget is None else gpu_budget + topup.gpu_hours
+            depth_k = None if depth_k is None else depth_k + run_topup.launches
+            sleep_k = None if sleep_k is None else sleep_k + run_topup.sleeps
+            gpu_ceiling = None if gpu_ceiling is None else gpu_ceiling + run_topup.gpu_hours
         runs.append(
             {
                 "run_id": record.run_id,
@@ -1247,7 +1258,11 @@ def collect_status(
                 "author_model": record.author_model,
                 "author_history": record.author_history,
                 "author_overridden": record.author_overridden,
-                "benchmark": record.benchmark,
+                "benchmark": (
+                    record.benchmark or str(stage.get("study_slug") or "study")
+                    if is_study_record(record)
+                    else record.benchmark
+                ),
                 "state": record.state,
                 "phase": "configuration-blocked" if blocked else stage.get("phase", ""),
                 # the agent's own headline: what it says it is working on

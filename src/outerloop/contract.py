@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import posixpath
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal
 
@@ -35,6 +35,12 @@ _GLOB_CHARS = set("*?[]!")
 MAX_GUIDANCE_CHARS = 8_000
 # The two files a directory-mode contract reads under its guidance directory.
 GUIDANCE_FILES = ("author.md", "panel.md")
+
+# Context feeds (e.g. merged study indices such as reports/README.md) are read
+# from base-ref git objects only, symlink-refused, and bounded per file and in
+# total — same trust boundary as guidance.
+MAX_CONTEXT_FEED_CHARS = 8_000
+MAX_CONTEXT_FEEDS_TOTAL_CHARS = 16_000
 
 
 def find_contract(read: Callable[[str], str | None]) -> tuple[str, str] | None:
@@ -75,11 +81,58 @@ def _guidance_dir(mode: str) -> PurePosixPath:
     return path
 
 
-def _capped(text: str) -> str:
-    if len(text) <= MAX_GUIDANCE_CHARS:
+def _capped(text: str, limit: int = MAX_GUIDANCE_CHARS, label: str = "guidance") -> str:
+    if len(text) <= limit:
         return text
-    marker = "\n[truncated to the guidance budget]"
-    return text[: MAX_GUIDANCE_CHARS - len(marker)].rstrip() + marker
+    marker = f"\n[truncated to the {label} budget]"
+    return text[: max(0, limit - len(marker))].rstrip() + marker
+
+
+def _context_feed_path(entry: str) -> PurePosixPath:
+    """A repo-relative read-only context feed path. Rejects escapes, globs,
+    `.git/`, `.outerloop/` (the workspace syscall channel), and line memory."""
+    path = normalize_path(entry)
+    if path.parts[0].casefold() == ".outerloop":
+        raise ScopeError(
+            "context_feeds must not point into .outerloop/ "
+            f"(the workspace syscall channel): {entry!r}"
+        )
+    if path.parts[0].casefold() in ("agent_memory", "agent_memory.md"):
+        raise ScopeError(f"context_feeds must not live in the agent's line memory: {entry!r}")
+    return path
+
+
+def read_context_feeds(
+    read: Callable[[str], str | None], paths: Sequence[str]
+) -> tuple[tuple[str, str], ...]:
+    """Read base-ref context feed blobs (e.g. merged study indices).
+
+    `read` fetches a repo-relative file's blob from the SAME ref/sha the
+    contract was read at (never the working tree, symlink-refused). Missing
+    files are skipped cleanly so a repo can declare `reports/README.md` before
+    its first study merges. Because feeds are read-only base-ref git objects,
+    paths under `.github/` or the roadmap are permitted, while `.outerloop/`
+    (syscall channel), `.git/`, and line memory are refused. Each file is
+    capped at MAX_CONTEXT_FEED_CHARS and all feeds combined at
+    MAX_CONTEXT_FEEDS_TOTAL_CHARS.
+    """
+    out: list[tuple[str, str]] = []
+    remaining = MAX_CONTEXT_FEEDS_TOTAL_CHARS
+    seen: set[str] = set()
+    for entry in paths:
+        norm = _context_feed_path(entry)
+        key = str(norm)
+        if key in seen or remaining <= 0:
+            continue
+        seen.add(key)
+        raw = read(key)
+        if raw is None:
+            continue
+        limit = min(MAX_CONTEXT_FEED_CHARS, remaining)
+        capped = _capped(raw, limit=limit, label="context feed")
+        out.append((key, capped))
+        remaining -= len(capped)
+    return tuple(out)
 
 
 def read_guidance(read: Callable[[str], str | None], mode: str) -> tuple[str, str]:
@@ -468,6 +521,64 @@ class StewardScope(_StrictModel):
     allowed: list[str] = Field(min_length=1)
 
 
+class StudyScope(_StrictModel):
+    """Paths the STUDY role may edit (e.g. report paths plus solver/config
+    paths so a study can revise model code behind new flags when a hypothesis
+    weakens on wider runs). Rejects always-forbidden paths and RECORD_PATHS;
+    unlike `steward`, may overlap solver `scope.allowed`."""
+
+    allowed: list[str] = Field(min_length=1)
+
+
+class StudyBudgets(_StrictModel):
+    """Compute and concurrency caps for study runs.
+
+    `gpu_hours_per_run` is an independent owner-declared per-study cap bounded
+    at 1,000 GPU-hours to catch typos while allowing multi-seed full-budget
+    studies. `runs_per_week` defaults to `contract.budgets.runs_per_week` when
+    omitted and is clamped at or below it.
+    """
+
+    gpu_hours_per_run: float = Field(default=0.0, ge=0, le=1000, allow_inf_nan=False)
+    runs_per_week: int | None = Field(default=None, gt=0)
+    review_topup: ReviewTopup | None = None
+    max_concurrent_gpus: int | None = Field(default=None, ge=1)
+    max_active_studies: int = Field(default=1, ge=1, le=8)
+    gpus: int = Field(default=0, ge=0, le=8)
+    nodes: int = Field(default=1, ge=1, le=64)
+    depth_k: int = Field(default=10, ge=0, le=16)
+    sleep_k: int = Field(default=20, ge=1, le=32)
+    session_max_turns: int | None = Field(default=None, gt=0)
+    session_minutes: int | None = Field(default=None, gt=0)
+    attempt_job_minutes: int | None = Field(default=None, gt=0)
+
+
+class StudyReport(_StrictModel):
+    """Report artifact requirements and optional orchestrator-side check."""
+
+    required_files: list[str] = Field(default_factory=list)
+    index_file: str | None = Field(default=None, min_length=1)
+    verify_command: str | None = Field(default=None, min_length=1)
+
+
+class StudyTrigger(_StrictModel):
+    """How study runs are triggered on a target repository."""
+
+    issue_label: str = Field(
+        default="outerloop:study", min_length=1, pattern=r"^[A-Za-z0-9:._-]{1,64}$"
+    )
+
+
+class StudyConfig(_StrictModel):
+    """Optional `study:` block enabling the scientific study role."""
+
+    scope: StudyScope
+    budgets: StudyBudgets = Field(default_factory=StudyBudgets)
+    report: StudyReport = Field(default_factory=StudyReport)
+    context_feeds: list[str] = Field(default_factory=list)
+    trigger: StudyTrigger = Field(default_factory=StudyTrigger)
+
+
 class Channels(_StrictModel):
     """Kernel-mediated context sharing; all channels default to enabled."""
 
@@ -502,6 +613,7 @@ class Contract(_StrictModel):
     roadmap: str = Field(min_length=1)
     suite: SuiteAggregate | None = None
     steward: StewardScope | None = None
+    study: StudyConfig | None = None
     # MERGE POLICY — the autonomy mode dial (docs/design/headline.md), the
     # target owner's declaration like a harness permission mode:
     #   manual (default): the bot opens PRs and arms auto-merge only when a
@@ -695,4 +807,48 @@ def load_contract(text: str, target_repo: str) -> Contract:
                         f"steward path {entry!r} overlaps the record ledger "
                         f"{str(rp)!r} (orchestrator-owned)"
                     )
+    if contract.study is not None:
+        # Same path-normalization rigor as solver/steward scope, rejecting
+        # always-forbidden paths and RECORD_PATHS; unlike steward, study scope
+        # may overlap solver scope.allowed so studies can revise model code
+        # behind new flags alongside reports.
+        records = [PurePosixPath(p) for p in RECORD_PATHS]
+        for entry in contract.study.scope.allowed:
+            allowed = normalize_path(entry)
+            if allowed.parts[0].casefold() == ".outerloop":
+                raise ScopeError(f"study path {entry!r} must not point into .outerloop/")
+            for path in forbidden:
+                if _overlaps(allowed, path):
+                    raise ScopeError(f"study path {entry!r} overlaps forbidden {str(path)!r}")
+            for rp in records:
+                if _overlaps(allowed, rp):
+                    raise ScopeError(
+                        f"study path {entry!r} overlaps the record ledger "
+                        f"{str(rp)!r} (orchestrator-owned)"
+                    )
+        study_allowed_folded = [_fold(normalize_path(e)) for e in contract.study.scope.allowed]
+        report_paths = list(contract.study.report.required_files)
+        if contract.study.report.index_file is not None:
+            report_paths.append(contract.study.report.index_file)
+        for entry in report_paths:
+            rp_norm = normalize_path(entry)
+            if rp_norm.parts[0].casefold() == ".outerloop":
+                raise ScopeError(f"study report path {entry!r} must not point into .outerloop/")
+            for path in forbidden:
+                if _overlaps(rp_norm, path):
+                    raise ScopeError(
+                        f"study report path {entry!r} overlaps forbidden {str(path)!r}"
+                    )
+            for rp in records:
+                if _overlaps(rp_norm, rp):
+                    raise ScopeError(
+                        f"study report path {entry!r} overlaps the record ledger {str(rp)!r}"
+                    )
+            sample = _fold(normalize_path(entry.replace("<study>", "study")))
+            if not any(sample == a or a in sample.parents for a in study_allowed_folded):
+                raise ScopeError(
+                    f"study report path {entry!r} is not covered by study.scope.allowed"
+                )
+        for entry in contract.study.context_feeds:
+            _context_feed_path(entry)
     return contract

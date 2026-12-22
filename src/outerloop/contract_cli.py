@@ -50,6 +50,17 @@ def main(argv: list[str] | None = None) -> int:
         f"\nBudget: {contract.budgets.gpu_hours_per_run} GPU-hours per run, "
         f"{contract.budgets.runs_per_week} runs per week"
     )
+    if contract.study is not None:
+        print("\nStudy role enabled:")
+        print("  Scope:")
+        for allowed in contract.study.scope.allowed:
+            print(f"    • {allowed}")
+        print(
+            f"  Budget: {contract.study.budgets.gpu_hours_per_run} GPU-hours per run, "
+            f"max {contract.study.budgets.max_active_studies} active"
+        )
+        if contract.study.context_feeds:
+            print(f"  Context feeds: {', '.join(contract.study.context_feeds)}")
     return 0
 
 

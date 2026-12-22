@@ -39,7 +39,6 @@ from outerloop.contract import (
     Benchmark,
     BenchmarkNotFoundError,
     Contract,
-    contract_text_in_tree,
     load_contract,
 )
 from outerloop.dispatch import (
@@ -63,6 +62,7 @@ from outerloop.github import (
     GitError,
     TokenProvider,
     Workspace,
+    context_feeds_at,
     contract_at,
     ensure_regular_git_dir,
     forget_filter_overrides,
@@ -557,6 +557,7 @@ RULER = (
 
 _ENDINGS_BY_OUTCOME = {
     "no-improvement": NEGATIVE_RESULT,
+    "no-change": NEGATIVE_RESULT,
     # the improvement was real but bought by regressing a sibling benchmark —
     # an honest negative with a named cause, not a malfunction
     "suite-regression": NEGATIVE_RESULT,
@@ -565,6 +566,7 @@ _ENDINGS_BY_OUTCOME = {
     "session-outage": STUCK,  # infrastructure failure, nothing about the run
     "eval-error": ABORTED,
     "scope-violation": ABORTED,
+    "study-gate-failed": ABORTED,
 }
 
 
@@ -609,6 +611,8 @@ def _best_effort(what: str, fn: Callable[[], object], secrets: tuple[str, ...] =
 
 
 STAGE_RETAINED_KEYS = (
+    "role",
+    "study_slug",
     "candidate_authors",
     "endpoint_wait",
     LEDGER_RETRY,
@@ -678,6 +682,8 @@ def _post_issue_finished(
     pr_url: str,
     summary: str,
     secrets: tuple[str, ...],
+    *,
+    outage_release: bool = False,
 ) -> None:
     """Post a run's terminal result back to the issue that requested it. When
     the run ends WITHOUT a PR (a negative or an error), include the
@@ -687,12 +693,17 @@ def _post_issue_finished(
     that PR later closes unmerged."""
     if not issue_number:
         return
-    from outerloop.intake import RELEASE_MARKER
+    from outerloop.intake import OUTAGE_RELEASE_MARKER, RELEASE_MARKER
 
     link = f"\n\nPull request: {pr_url}" if pr_url else ""
     # no PR opened -> nothing will ever resolve this issue, so free the claim
     # (bounded by intake's per-issue attempt cap).
-    release = f"{RELEASE_MARKER}\n" if not pr_url else ""
+    if pr_url:
+        release = ""
+    elif outage_release:
+        release = f"{RELEASE_MARKER}\n{OUTAGE_RELEASE_MARKER}\n"
+    else:
+        release = f"{RELEASE_MARKER}\n"
     _best_effort(
         "issue report",
         lambda: github.comment(
@@ -1505,12 +1516,20 @@ def run_author_leg(
     github: Forge,
     secrets: tuple[str, ...],
     guidance: str = "",
+    context_feeds: tuple[tuple[str, str], ...] = (),
     **kwargs: Any,
 ) -> AttemptResult:
     """Prepare the author channel and run a resumed leg through the orchestrator."""
+    from outerloop.orchestrator import study_out_of_scope
+    from outerloop.study import is_study_record, study_benchmark
+
     directory = run_root / "runs" / record.run_id
     contract = load_contract(contract_text, record.target)
-    bench = contract.benchmark(record.benchmark)
+    is_study = is_study_record(record)
+    study_slug = str(record.stage.get("study_slug") or "study")
+    bench = (
+        study_benchmark(contract, study_slug) if is_study else contract.benchmark(record.benchmark)
+    )
     record = dc_replace(
         record,
         verification=bench.verification,
@@ -1569,6 +1588,9 @@ def run_author_leg(
             )
     if record.agent_id.startswith("steward"):
         kwargs.setdefault("scope_validator", steward_out_of_scope)
+    elif is_study:
+        kwargs.setdefault("scope_validator", study_out_of_scope)
+        kwargs.setdefault("study_slug", study_slug)
     kwargs.setdefault("ruler", RULER)
     resume_session_id = record.resume_session_id
     if record.stage.get("capacity_wait") and not getattr(harness, "supports_resume", True):
@@ -1582,8 +1604,9 @@ def run_author_leg(
         if line_ref and memory.is_file() and not memory.is_symlink():
             with memory.open("rb") as stream:
                 kwargs.setdefault("line_memory", stream.read(65_536).decode("utf-8", "replace"))
-        # guidance reaches only a fresh brief; a resume keeps its first pass's
+        # guidance and context_feeds reach only a fresh brief; a resume keeps its first pass's
         kwargs.setdefault("guidance", guidance)
+        kwargs.setdefault("context_feeds", context_feeds)
     result = attempt_once(
         config,
         contract_text,
@@ -1657,7 +1680,9 @@ def _wake_author_sleep(
     eval_minutes: int | None,
     author_guidance: str = "",
     panel_guidance: str = "",
+    context_feeds: tuple[tuple[str, str], ...] = (),
     judged: tuple[str, str, AttemptResult] | None = None,
+    study_evaluator: Any = None,
 ) -> AttemptOutcome:
     """Wake a syscall park and resume the AUTHOR: deliver the launches' results
     into the sandbox, resume the SAME session through the climb's resume-entry
@@ -1676,7 +1701,7 @@ def _wake_author_sleep(
     from outerloop.syscall import Launch as SyscallLaunch
 
     def _end(result: AttemptResult, drop_refs: list[str]) -> AttemptOutcome:
-        if record.pr_url and result.outcome != "improved":
+        if record.pr_url and result.outcome not in ("improved", "studied"):
             latest = load_record(run_root, run_id)
             if latest.state == ENDED:
                 return AttemptOutcome(run_id=run_id, outcome=latest.ending, pr_url=latest.pr_url)
@@ -1799,6 +1824,38 @@ def _wake_author_sleep(
             ),
             drop_refs=[sleep_ref],
         )
+
+    from outerloop.orchestrator import SubprocessEvaluator
+    from outerloop.study import is_study_record, run_study_gate
+
+    is_study = is_study_record(record)
+    study_slug = str(record.stage.get("study_slug") or "study")
+    if (
+        is_study
+        and not record.pr_url
+        and not record.stage.get("capacity_wait")
+        and record.stage.get("candidate_sha")
+    ):
+        expected_sha = str(record.stage["candidate_sha"])
+        expected_tree = ws.git("rev-parse", f"{expected_sha}^{{tree}}").strip()
+        live_snap = snapshot_tree(ws, expected_sha, author=config.bot_login, run_id=run_id)
+        try:
+            live_tree = live_snap.tree
+        finally:
+            drop_snapshot(ws, live_snap)
+        if live_tree != expected_tree:
+            return _end_refused_wake(
+                run_root,
+                record,
+                WorkspaceDrift(
+                    f"study workspace drifted while parked (expected tree {expected_tree[:12]}, "
+                    f"found {live_tree[:12]})"
+                ),
+                now,
+                secrets,
+                ws.auth,
+                forge=github,
+            )
 
     # Deliver: read each launch's job output, copy declared artifacts into the
     # excluded channel, and render the data-fenced wake text. The stage stores
@@ -1960,7 +2017,21 @@ def _wake_author_sleep(
             secrets=secrets,
             guidance=panel_guidance,
         )
-        if panel_lenses
+        if panel_lenses and not is_study
+        else None
+    )
+    eval_obj = (
+        study_evaluator
+        if study_evaluator is not None
+        else (SubprocessEvaluator(container_image=dispatch.image) if is_study else None)
+    )
+    study_gate = (
+        (
+            lambda sha, paths: run_study_gate(
+                ws, workspace, contract, study_slug, sha, paths, eval_obj
+            )
+        )
+        if is_study
         else None
     )
 
@@ -1989,12 +2060,14 @@ def _wake_author_sleep(
             spec=spec,
             panel_runner=panel_runner,
             guidance=author_guidance,
+            context_feeds=context_feeds,
             on_inbox_delivered=acknowledge,
             tree_of=lambda sha: ws.git("rev-parse", f"{sha}^{{tree}}").strip(),
             on_stop=(lambda session: AttemptResult(outcome="review", session=session))
             if record.pr_url
             else None,
             judged=judged or _stage_judged(record),
+            study_gate=study_gate,
         )
         _clear_resume_block(run_root, run_id, now)
     except RunParked as p:
@@ -3030,6 +3103,7 @@ def resume_run(
     panel_skip: str = "",
     harness: Harness | None = None,
     spec: RoleSpec | None = None,
+    study_evaluator: Any = None,
 ) -> AttemptOutcome:
     try:
         return _resume_run(
@@ -3045,6 +3119,7 @@ def resume_run(
             panel_skip=panel_skip,
             harness=harness,
             spec=spec,
+            study_evaluator=study_evaluator,
         )
     except (BenchmarkNotFoundError, TargetImageError) as exc:
         return _end_refused_wake(
@@ -3066,6 +3141,7 @@ def _resume_run(
     panel_skip: str = "",
     harness: Harness | None = None,
     spec: RoleSpec | None = None,
+    study_evaluator: Any = None,
 ) -> AttemptOutcome:
     """Wake a parked dispatched climb and re-enter its decision WITHOUT the
     session (`orchestrator.resume_attempt`), from the record `_park_run` wrote.
@@ -3133,6 +3209,10 @@ def _resume_run(
     # Discover CURRENT policy outside the author's object store before fetching
     # any refs into it. The saved contract and dirty working tree can both be
     # stale; only the canonical base branch can authorize sharing on this wake.
+    from outerloop.study import is_study_record, study_benchmark
+
+    is_study = is_study_record(record)
+    study_slug = str(stage.get("study_slug") or "study")
     policy_branch = str(stage.get("base_branch") or base_branch)
     try:
         with tempfile.TemporaryDirectory(prefix=".wake-policy-", dir=run_dir) as directory:
@@ -3143,7 +3223,11 @@ def _resume_run(
                 single_branch=policy_branch,
             )
             current_contract = load_contract(contract_at(policy_ws, "HEAD"), record.target)
-            current_contract.benchmark(record.benchmark)
+            if is_study:
+                if current_contract.study is None:
+                    raise BenchmarkNotFoundError("study role is disabled in the base contract")
+            else:
+                current_contract.benchmark(record.benchmark)
     except GitError:
         # A deleted base ends the wake as before; transport failures stay retryable.
         refs = ws.git_network(
@@ -3238,7 +3322,12 @@ def _resume_run(
     contract_text = contract_at(ws, base_sha)
     contract = load_contract(contract_text, record.target)
     dispatch = dispatch.for_contract(contract)
-    bench = contract.benchmark(record.benchmark)
+    if is_study:
+        if contract.study is None:
+            raise BenchmarkNotFoundError("study role is disabled in the pinned contract")
+        bench = study_benchmark(contract, study_slug)
+    else:
+        bench = contract.benchmark(record.benchmark)
     if contract.channels != current_contract.channels:
         # Keep the sealed scope, evaluation and verification rules, applying only
         # the current channels. Leave default contract bytes untouched.
@@ -3248,10 +3337,19 @@ def _resume_run(
         data["channels"] = current_contract.channels.model_dump(exclude_defaults=True)
         contract_text = yaml.safe_dump(data)
         contract = load_contract(contract_text, record.target)
-        bench = contract.benchmark(record.benchmark)
-    # guidance rides the SAME pinned base sha the contract read above used —
+        bench = (
+            study_benchmark(contract, study_slug)
+            if is_study
+            else contract.benchmark(record.benchmark)
+        )
+    # guidance and context_feeds ride the SAME pinned base sha the contract read above used —
     # never the session's working tree
     author_guidance, panel_guidance = guidance_at(ws, base_sha, contract.guidance)
+    feeds = (
+        context_feeds_at(ws, base_sha, contract.study.context_feeds)
+        if contract.study is not None and contract.channels.shared_reports
+        else ()
+    )
     config = RunConfig(
         target=record.target,
         benchmark=record.benchmark,
@@ -3259,7 +3357,7 @@ def _resume_run(
         bot_login=forge_identity(github),
         author_history=record.author_history,
     )
-    eval_minutes = contract.benchmark(record.benchmark).eval_minutes
+    eval_minutes = None if is_study else contract.benchmark(record.benchmark).eval_minutes
     # a submitted park carries the author's declared eval walltime: the
     # wake's measurer (a re-dispatch) and deadline floor honor it
     declared = int(record.stage.get("eval_minutes", 0) or 0)  # type: ignore[call-overload]
@@ -3316,6 +3414,8 @@ def _resume_run(
             eval_minutes=eval_minutes,
             author_guidance=author_guidance,
             panel_guidance=panel_guidance,
+            context_feeds=feeds,
+            study_evaluator=study_evaluator,
         )
 
     # rebuild the session from what the park saved: the (redacted) write-up and
@@ -4110,7 +4210,7 @@ def _finish_attempt(
         if k in ("launches_used", "sleeps_used", "gpu_hours_used")
     }
     record = dc_replace(record, stage={**_message_stage(run_root, record), **meter})
-    if result.outcome == "improved":
+    if result.outcome in ("improved", "studied"):
         return publish(
             result=result,
             ws=ws,
@@ -4176,6 +4276,7 @@ def _finish_attempt(
         record.pr_url,
         result.report(config, redact_secrets=secrets)[:8000],
         secrets,
+        outage_release=(result.outcome == "session-outage"),
     )
     return AttemptOutcome(
         run_id=run_id, outcome=result.outcome, pr_url=record.pr_url, report_path=str(report_path)
@@ -4323,6 +4424,28 @@ def publish(
     record = dc_replace(
         record, stage={**record.stage, "base_sha": base_sha, "base_branch": base_branch}
     )
+    from outerloop.study import is_study_record
+
+    if is_study_record(record):
+        return _publish_study(
+            result=result,
+            ws=ws,
+            run_root=run_root,
+            run_dir=run_dir,
+            run_id=run_id,
+            record=record,
+            config=config,
+            contract=contract,
+            github=github,
+            now=now,
+            secrets=secrets,
+            base_branch=base_branch,
+            base_sha=base_sha,
+            issue_number=issue_number,
+            date=date,
+            report_path=report_path,
+            wrote_report=wrote_report,
+        )
     try:
         bench = contract.benchmark(config.benchmark)
     except BenchmarkNotFoundError as exc:
@@ -4966,6 +5089,291 @@ def publish(
     )
 
 
+def _publish_study(
+    *,
+    result: AttemptResult,
+    ws: Workspace,
+    run_root: Path,
+    run_dir: Path,
+    run_id: str,
+    record: RunRecord,
+    config: RunConfig,
+    contract: Contract,
+    github: Forge,
+    now: float,
+    secrets: tuple[str, ...],
+    base_branch: str,
+    base_sha: str,
+    issue_number: int,
+    date: str,
+    report_path: Path,
+    wrote_report: bool,
+) -> AttemptOutcome:
+    """Publish a report-gated study commit: open or update a manual-merge PR.
+
+    HARD INVARIANT: never arms GitHub auto-merge and always leaves
+    `auto_blessed_head=""`, even when `contract.merge == "auto"`.
+    """
+    from outerloop.study import study_pr_body
+
+    study_slug = str(record.stage.get("study_slug") or "study")
+    try:
+        ws.fetch_origin()
+        current = load_contract(contract_at(ws, f"origin/{base_branch}"), config.target)
+        if current.study is None:
+            return _end_refused_wake(
+                run_root,
+                record,
+                BenchmarkNotFoundError("study role is disabled in the base contract"),
+                now,
+                secrets,
+                ws.auth,
+                snapshot_attempted=True,
+                forge=github,
+            )
+    except Exception as exc:
+        return _end_refused_wake(
+            run_root, record, exc, now, secrets, ws.auth, snapshot_attempted=True, forge=github
+        )
+
+    def refuse(
+        text: str, head: str = "", *, moved: bool = False, quoted_text: str = ""
+    ) -> AttemptOutcome:
+        record_event(
+            run_dir,
+            "syscall.decision",
+            {"verb": "submit", "outcome": "refused", "reason": redact(text, secrets)},
+        )
+        append(
+            run_dir,
+            Message(
+                0,
+                "base-moved" if moved else "note",
+                "git" if moved else "kernel",
+                thread_for(record),
+                now,
+                f"publish-refused:{result.candidate_sha}:{head}:{text}",
+                {
+                    "text": text,
+                    "quoted_text": quoted_text,
+                    "pr_head": head,
+                    "sealed_sha": result.candidate_sha,
+                },
+                origin="" if moved else record.run_id,
+            ),
+        )
+        final = dc_replace(_clear_stage(record, run_root), state=PARKED, auto_blessed_head="")
+        save_record(run_root, final, now)
+        return AttemptOutcome(run_id=run_id, outcome="publish-refused", pr_url=record.pr_url)
+
+    if record.pr_url:
+        number = int(record.pr_url.rstrip("/").split("/")[-1])
+        try:
+            pr = github.get_pull_request(record.target, number)
+            if pr.get("state") == "closed" or pr.get("merged"):
+                return refuse("Publish refused: the PR is closed.")
+            try:
+                disarmed = github.disable_auto_merge(record.target, number)
+            except Exception:
+                disarmed = False
+            if not disarmed:
+                return refuse("Publish refused: auto-merge could not be confirmed disarmed.")
+            head = str((pr.get("head") or {}).get("sha", ""))
+            branch = str((pr.get("head") or {}).get("ref", ""))
+            if not head or not _is_ancestor(ws, head, result.candidate_sha):
+                return refuse(
+                    f"Publish refused: PR head {head} is not contained in "
+                    f"sealed commit {result.candidate_sha}.",
+                    head,
+                    moved=True,
+                )
+            common = ws.git("merge-base", base_sha, head).strip()
+            parents = ["-p", head]
+            if common != base_sha and _is_ancestor(ws, base_sha, result.candidate_sha):
+                parents += ["-p", base_sha]
+            pushed_sha = ws.git(
+                *git_identity(config.bot_login),
+                "commit-tree",
+                ws.git("rev-parse", f"{result.candidate_sha}^{{tree}}").strip(),
+                *parents,
+                "-m",
+                f"study: update {study_slug}\n\nAgent: {config.agent_id}",
+            ).strip()
+            ws.git("checkout", "-f", "-B", branch, pushed_sha)
+            ws.git("clean", "-fd")
+            try:
+                ws.push(branch)
+            except GitError as exc:
+                if _is_git_tamper(exc):
+                    raise
+                latest_pr = github.get_pull_request(record.target, number)
+                moved = str((latest_pr.get("head") or {}).get("sha", ""))
+                return refuse(
+                    f"Publish refused: fast-forward push failed; PR head is {moved}.",
+                    moved,
+                    moved=True,
+                )
+        except Exception as exc:
+            if isinstance(exc, GitError) and _is_git_tamper(exc):
+                return _end_refused_wake(
+                    run_root,
+                    record,
+                    exc,
+                    now,
+                    secrets,
+                    ws.auth,
+                    snapshot_attempted=True,
+                    forge=github,
+                )
+            return refuse(
+                "Publish refused: could not update the pull request.",
+                quoted_text=redact(str(exc), secrets),
+            )
+        _best_effort(
+            "study update addendum",
+            lambda: github.append_pull_body(
+                record.target,
+                number,
+                f"---\n**Edit ({date}, study update):** pushed `{pushed_sha[:12]}`.\n\n"
+                f"{redact(result.submit_report or 'study updated', secrets)[:20_000]}",
+            ),
+            secrets,
+        )
+        final = dc_replace(
+            _clear_stage(record, run_root),
+            state=PARKED,
+            auto_blessed_head="",
+            auto_bless_reason="study PRs are always manual-merge",
+            resume_session_id=(
+                result.session.session_id if result.session else record.resume_session_id
+            ),
+        )
+        save_record(run_root, final, now)
+        return AttemptOutcome(
+            run_id=run_id,
+            outcome="studied",
+            pr_url=record.pr_url,
+            report_path=str(report_path) if wrote_report else "",
+        )
+
+    pr_url = ""
+    outcome_name = "studied"
+    branch = f"{config.branch_prefix}/{run_id}"
+    pushed = False
+    try:
+        if not result.candidate_sha:
+            raise EvalError("study result missing sealed candidate sha")
+        existing: dict[str, object] | None = None
+        try:
+            existing = github.find_open_pull_for_head(config.target, branch, base_branch)
+        except Exception as exc:
+            log.warning(
+                "idempotency PR lookup failed for %s: %s",
+                run_id,
+                redact(f"{type(exc).__name__}: {exc}", secrets),
+            )
+        if existing:
+            pr_url = str(existing.get("html_url", ""))
+            ws.git("checkout", "-f", "-B", branch, result.candidate_sha)
+        else:
+            ws.git("checkout", "-f", "-B", branch, result.candidate_sha)
+            ws.git("clean", "-fd")
+            ws.push(branch)
+            pushed = True
+            body = study_pr_body(
+                target=config.target,
+                study_slug=study_slug,
+                agent_id=config.agent_id,
+                issue_number=issue_number,
+                verify_note=result.note or "Report artifacts verified.",
+                report_text=result.submit_report
+                or (result.session.final_text if result.session else ""),
+                experiments=experiments_rows(run_dir),
+                github=github,
+                secrets=secrets,
+            )
+            pr_url = github.create_pull(
+                config.target,
+                title=f"[study] {study_slug}",
+                head=branch,
+                base=base_branch,
+                body=body,
+                draft=False,
+            )
+        record_event(run_dir, "pr.open", {"url": pr_url, "head_sha": result.candidate_sha})
+        stage = {**record.stage, "review_topup": True}
+        final = dc_replace(
+            record,
+            state=PARKED,
+            pr_url=pr_url,
+            stage=stage,
+            auto_blessed_head="",
+            auto_bless_reason="study PRs are always manual-merge",
+            auto_bless_reason_kind="other",
+            resume_session_id=result.session.session_id if result.session else "",
+            ending_note=pr_url,
+        )
+    except Exception as exc:
+        if isinstance(exc, GitError) and _is_git_tamper(exc):
+            return _end_refused_wake(
+                run_root, record, exc, now, secrets, ws.auth, snapshot_attempted=True, forge=github
+            )
+        log.warning(
+            "study publish failed for %s: %s",
+            run_id,
+            redact(f"{type(exc).__name__}: {exc}", secrets),
+        )
+        outcome_name = "publish-error"
+        final = dc_replace(
+            record,
+            state=ENDED,
+            ending=ABORTED,
+            ending_note=(
+                (f"branch left on remote: {branch}; " if pushed else "")
+                + redact(f"{type(exc).__name__}: {exc}", secrets)[:480]
+            ),
+        )
+    # _clear_stage zeroes deadline/experiment_job_id/terminal_seen/wake_attempts
+    # while retaining role, study_slug, base_sha, base_branch, and spend meters.
+    final = _clear_stage(final, run_root)
+    _best_effort(
+        "final record",
+        lambda: (
+            finish_run(
+                run_root,
+                final,
+                final.ending,
+                final.ending_note,
+                now,
+                forge=github,
+                snapshot_attempted=True,
+                secrets=secrets,
+            )
+            if final.state == ENDED
+            else save_record(run_root, final, now)
+        ),
+        secrets,
+    )
+    if issue_number:
+        _post_issue_finished(
+            github,
+            config.target,
+            issue_number,
+            run_id,
+            outcome_name,
+            pr_url,
+            redact(result.report(config, redact_secrets=secrets), secrets)[:8000],
+            secrets,
+        )
+    log.info("study run %s: %s %s", run_id, outcome_name, pr_url)
+    return AttemptOutcome(
+        run_id=run_id,
+        outcome=outcome_name,
+        pr_url=pr_url,
+        report_path=str(report_path) if wrote_report else "",
+    )
+
+
 def live_attempt(
     config: RunConfig,
     run_root: Path,
@@ -4988,6 +5396,9 @@ def live_attempt(
     panel_lenses: tuple[PanelLens, ...] = (),
     dispatch: DispatchSettings | None = None,
     eval_image: str = "",
+    study_slug: str = "",
+    base_ref: str = "",
+    study_evaluator: Any = None,
 ) -> AttemptOutcome:
     """Run one climb against the real target repo. With `panel_lenses`, the
     pre-PR verification panel gates the claim before any PR exists
@@ -5001,11 +5412,36 @@ def live_attempt(
     # here on has a record to end.
     import os as _os
 
+    from outerloop.intake import issue_claim_state, lane_marker
+    from outerloop.orchestrator import SubprocessEvaluator, study_out_of_scope
+    from outerloop.roles import study_spec as _study_spec
+    from outerloop.study import (
+        is_study_record,
+        run_study_gate,
+        study_benchmark,
+        study_runs_per_week,
+        validate_base_ref,
+        validate_study_agent_id,
+    )
+
+    is_study = bool(study_slug)
+    if is_study:
+        validate_study_agent_id(config.agent_id)
+    if base_ref:
+        base_ref = validate_base_ref(base_ref)
+    initial_stage: dict[str, object] = {}
+    if task_hypothesis:
+        initial_stage["hypothesis"] = redact(task_hypothesis, secrets)
+    if is_study:
+        initial_stage["role"] = "study"
+        initial_stage["study_slug"] = study_slug
+        initial_stage["base_branch"] = base_branch
+
     record = RunRecord(
         run_id=run_id,
         target=config.target,
-        task_title=f"improve {config.benchmark}",
-        benchmark=config.benchmark,
+        task_title=f"study: {study_slug}" if is_study else f"improve {config.benchmark}",
+        benchmark="" if is_study else config.benchmark,
         state="running",
         agent_id=config.agent_id,
         deadline=now + 24 * 3600,
@@ -5016,7 +5452,7 @@ def live_attempt(
         author_limits=author_limits,
         author_key_file=author_key_file,
         run_job_id=_os.environ.get("SLURM_JOB_ID", ""),
-        stage={"hypothesis": redact(task_hypothesis, secrets)} if task_hypothesis else {},
+        stage=initial_stage,
     )
     try:
         save_record(run_root, record, now)
@@ -5066,8 +5502,15 @@ def live_attempt(
         # A missing base branch fails loudly as attempt-error.
         ws.git("checkout", "-q", "-B", base_branch, f"origin/{base_branch}")
         _exclude_merge_artifacts(workspace)
-        contract_text = contract_text_in_tree(workspace)
+        # Always load contract, guidance, and context_feeds from trusted
+        # `origin/{base_branch}` BEFORE checking out any optional `--base-ref`.
+        trusted_base_sha = ws.git("rev-parse", f"origin/{base_branch}").strip()
+        contract_text = contract_at(ws, trusted_base_sha)
         contract = load_contract(contract_text, config.target)
+        if is_study and contract.study is None:
+            raise ValueError(
+                "the contract declares no study configuration; study role is not enabled"
+            )
         eval_image_sha256 = ""
         if contract.environment is not None:
             if dispatch is not None:
@@ -5078,32 +5521,51 @@ def live_attempt(
                 verify_target_image(contract.environment.container, contract.environment.sha256)
                 eval_image = contract.environment.container
                 eval_image_sha256 = contract.environment.sha256
-        # guidance is read from the SAME base-branch ref the contract tree
-        # was checked out from, via git objects only (never the working
+        # guidance and context_feeds are read from the SAME base-branch ref
+        # the contract was read from, via git objects only (never the working
         # tree, where a symlink could read outside the repo) — before any
-        # line checkout, so a line cannot shape its own guidance (same rule
-        # as its budgets)
-        author_guidance, panel_guidance = guidance_at(
-            ws, f"origin/{base_branch}", contract.guidance
+        # line or base-ref checkout
+        author_guidance, panel_guidance = guidance_at(ws, trusted_base_sha, contract.guidance)
+        feeds = (
+            context_feeds_at(ws, trusted_base_sha, contract.study.context_feeds)
+            if contract.study is not None and contract.channels.shared_reports
+            else ()
+        )
+        if is_study and base_ref and base_ref != base_branch:
+            # Treat `--base-ref` strictly as the starting code tree; its diff
+            # against `origin/{base_branch}` is still scope-checked.
+            ws.git_network("fetch", str(ws.url or ws.remote_url()), base_ref)
+            ws.git("checkout", "-q", "-B", base_branch, "FETCH_HEAD")
+            _exclude_merge_artifacts(workspace)
+        _verification_bench = (
+            study_benchmark(contract, study_slug)
+            if is_study
+            else contract.benchmark(config.benchmark)
         )
         record = dc_replace(
             record,
-            verification=contract.benchmark(config.benchmark).verification,
+            verification=_verification_bench.verification,
             channels=contract.channels.model_dump(exclude_defaults=True),
+            stage={**record.stage, "base_sha": trusted_base_sha, "base_branch": base_branch},
         )
         # Default policy retains the existing best-effort record-write behavior.
         # Nondefault trust/sharing must be durable before the author starts.
-        if record.verification == "gate" and all(record.channels.values()):
+        if record.verification == "gate" and all(record.channels.values()) and not is_study:
             _best_effort("run policy record", lambda: save_record(run_root, record, now), secrets)
         else:
             save_record(run_root, record, now)
         if (stored := bound_limits(record.author_limits)) is not None:
             # Direct climbs learn the trusted contract only after cloning. Queued
             # climbs already carry its clamp; neither path rereads operator settings.
-            bound = clamp_bound_limits(stored, contract.budgets)
+            budget_source = (
+                contract.study.budgets
+                if is_study and contract.study is not None
+                else contract.budgets
+            )
+            bound = clamp_bound_limits(stored, budget_source)
             record = dc_replace(record, author_limits=asdict(bound))
             save_record(run_root, record, now)
-            spec = author_spec(
+            spec = (_study_spec if is_study else author_spec)(
                 max_turns=bound.session_max_turns, walltime_s=bound.session_minutes * 60
             )
             from outerloop.harness import ClaudeCodeHarness, CodexHarness, HermesHarness
@@ -5122,7 +5584,11 @@ def live_attempt(
 
         week_ago = now - 7 * 24 * 3600
         recent = [
-            r for r in list_runs(run_root) if r.target == config.target and r.created >= week_ago
+            r
+            for r in list_runs(run_root)
+            if r.target == config.target
+            and r.created >= week_ago
+            and is_study_record(r) == is_study
         ]
         # a marker whose job already has a record (this run's included) is
         # the same attempt, not a second one — count each job once
@@ -5134,30 +5600,36 @@ def live_attempt(
         # stays on the cap's conservative side either way
         used_week = len(recent) + sum(
             1
-            for _agent, marker in list_pendings(run_root, config.target)
+            for agent_name, marker in list_pendings(run_root, config.target)
             if float(marker.get("submitted_at", 0) or 0) >= week_ago
             and str(marker.get("job_id", "")) not in recorded_jobs
+            and str(marker.get("agent_id") or agent_name).startswith("study-") == is_study
         )
-        _budget_bench = contract.benchmark(config.benchmark)
+        _budget_bench = (
+            study_benchmark(contract, study_slug)
+            if is_study
+            else contract.benchmark(config.benchmark)
+        )
+        weekly_cap = (
+            study_runs_per_week(contract) if is_study else int(contract.budgets.runs_per_week)
+        )
+        gpu_cap = (
+            float(contract.study.budgets.gpu_hours_per_run)
+            if is_study and contract.study is not None
+            else float(contract.budgets.gpu_hours_per_run or 0.0)
+        )
         config = dc_replace(
             config,
             budget=BudgetState(
-                gpu_hours_remaining=(
-                    float(contract.budgets.gpu_hours_per_run or 0.0) if _budget_bench.gpus else 0.0
-                ),
-                runs_remaining_this_week=max(0, int(contract.budgets.runs_per_week) - used_week),
+                gpu_hours_remaining=(gpu_cap if _budget_bench.gpus else 0.0),
+                runs_remaining_this_week=max(0, weekly_cap - used_week),
             ),
         )
-        # Author syscalls (research-loop.md, "one syscall") are CONTRACT-DRIVEN:
-        # armed whenever the deployment can deliver them — dispatch coords (the
-        # launches and the gate run as Slurm jobs) and a resumable backend (the
-        # wake resumes the SAME session) — and the benchmark has not opted out
-        # (`depth_k: 0`). With the channel (`.outerloop/`) armed it never
-        # enters diffs or scope — repo-local exclude. With the feature off, an
-        # untracked `.outerloop/` file must be staged and judged like any
-        # other agent edit, not silently hidden by a magic dir name (the off
-        # state stays byte-identical).
-        _bench = contract.benchmark(config.benchmark)
+        _bench = (
+            study_benchmark(contract, study_slug)
+            if is_study
+            else contract.benchmark(config.benchmark)
+        )
         # Research lines: move HEAD to the agent's own branch BEFORE anything
         # reads the tree — the contract above came from the base branch (a
         # line must not shape its own budgets), and the syscall-channel check
@@ -5264,16 +5736,20 @@ def live_attempt(
         if issue_number:
             from outerloop.intake import CLAIM_MARKER
 
-            already = any(
-                has_marker(str(c.get("body", "")), "claimed")
-                for c in github.list_comments(config.target, issue_number)
+            comments = github.list_comments(config.target, issue_number)
+            already_claimed = (
+                issue_claim_state(comments, config.bot_login).claimed
+                if config.bot_login.strip()
+                else any(has_marker(str(c.get("body", "")), "claimed") for c in comments)
             )
-            if not already:  # manual CLI runs claim here; tick runs claimed at submit
+            if not already_claimed:  # manual CLI runs claim here; tick runs claimed at submit
+                tag = f"\n{lane_marker('study')}" if is_study else ""
+                what = f"study `{study_slug}`" if is_study else f"benchmark `{config.benchmark}`"
                 github.comment(
                     config.target,
                     issue_number,
-                    f"{CLAIM_MARKER}\nPicked up as run `{run_id}` "
-                    f"(benchmark `{config.benchmark}`). A report will follow here.",
+                    f"{CLAIM_MARKER}{tag}\nPicked up as run `{run_id}` "
+                    f"({what}). A report will follow here.",
                 )
 
         # Expensive benchmarks measure as dispatched jobs; cheap ones measure
@@ -5281,7 +5757,7 @@ def live_attempt(
         # is the benchmark's eval-time hint against the in-job runway, decided
         # ONCE here so the baseline setup, the measurer, and the park deadline
         # all agree on it.
-        eval_minutes = contract.benchmark(config.benchmark).eval_minutes
+        eval_minutes = None if is_study else contract.benchmark(config.benchmark).eval_minutes
         wants_dispatch = should_dispatch(eval_minutes)
         dispatched = dispatch is not None and wants_dispatch
         if wants_dispatch and dispatch is None:
@@ -5294,10 +5770,9 @@ def live_attempt(
                 eval_minutes,
             )
 
-        # the panel's base is the PRE-SESSION commit — the exact tree the
-        # baseline was measured on — never origin/<base_branch>, which can
-        # name a different branch than the clone's checkout
-        pre_session_sha = ws.git("rev-parse", "HEAD").strip()
+        # For studies, pin pre_session_sha to trusted_base_sha (`origin/{base_branch}`)
+        # so wakes/publishes always load the contract from the trusted base branch.
+        pre_session_sha = trusted_base_sha if is_study else ws.git("rev-parse", "HEAD").strip()
         # A line head may be the measurement base; freshness tracks the base branch tip.
         pinned_tip = _rev(ws, f"refs/remotes/origin/{base_branch}")
         panel_runner = (
@@ -5315,7 +5790,7 @@ def live_attempt(
                 secrets=secrets,
                 guidance=panel_guidance,
             )
-            if panel_lenses
+            if panel_lenses and not is_study
             else None
         )
         # ONE measurer either way: every measure is a job that checks its
@@ -5389,10 +5864,33 @@ def live_attempt(
         def ruler_sha(sha: str) -> str:
             return _ruler_provenance(ws, contract, _bench, sha)
 
+        study_eval_obj = (
+            study_evaluator
+            if study_evaluator is not None
+            else (
+                SubprocessEvaluator(
+                    container_image=dispatch.image if dispatch is not None else eval_image
+                )
+                if is_study
+                else None
+            )
+        )
+        study_gate_fn = (
+            (
+                lambda sha, paths: run_study_gate(
+                    ws, workspace, contract, study_slug, sha, paths, study_eval_obj
+                )
+            )
+            if is_study
+            else None
+        )
+
         try:
             # the last-known score orients the brief only; the gate re-measures
             # both sides after the session, so None (a first run) is fine.
-            prior_best = display_leader(github, config.target).get(config.benchmark)
+            prior_best = (
+                None if is_study else display_leader(github, config.target).get(config.benchmark)
+            )
             result = attempt_once(
                 config,
                 contract_text,
@@ -5431,6 +5929,7 @@ def live_attempt(
                 line_memory=line_memory,
                 line_divergence=line_divergence,
                 guidance=author_guidance,
+                context_feeds=feeds,
                 launcher=launcher,
                 watcher=(
                     _make_watcher(dispatch, run_root, run_id, workspace, config)
@@ -5439,6 +5938,9 @@ def live_attempt(
                 ),
                 tree_of=lambda sha: ws.git("rev-parse", f"{sha}^{{tree}}").strip(),
                 ruler_sha=ruler_sha,
+                scope_validator=study_out_of_scope if is_study else out_of_scope,
+                study_slug=study_slug,
+                study_gate=study_gate_fn,
             )
         except EndpointUnavailable as exc:
             # Reuse a jobless capacity park; its first wake starts the author.
@@ -6012,10 +6514,13 @@ def main() -> int:
         args.key_file = wake_key_file
         # the wake runs the SAME verification panel as a fresh climb, so a
         # dispatched improvement is not published unverified.
+        from outerloop.study import is_study_record
+
+        _wake_is_study = isinstance(_wake_record, RunRecord) and is_study_record(_wake_record)
         try:
             wake_lenses, wake_panel_secrets = (
                 ((), ())
-                if args.panel_skip
+                if (args.panel_skip or _wake_is_study)
                 else _panel_lenses_from_args(
                     args, author_backend=wake_backend, author_model=wake_model
                 )
@@ -6046,11 +6551,13 @@ def main() -> int:
             if wake_api_key and wake_api_key in wake_panel_secrets:
                 args.panel_skip = "a panel judge key is this run's author key (role separation)"
                 wake_lenses = ()
-            from outerloop.roles import steward_spec
+            from outerloop.roles import steward_spec, study_spec
 
             role_spec = (
                 steward_spec
                 if str(getattr(_wake_record, "agent_id", "")).startswith("steward")
+                else study_spec
+                if _wake_is_study
                 else author_spec
             )
             wake_spec = role_spec(max_turns=args.max_turns, walltime_s=args.session_minutes * 60)
@@ -6461,7 +6968,7 @@ def finish_run(
             lambda: drop_snapshot(ws, Snapshot(commit="", tree="", ref=ref)),
             secrets,
         )
-    if not snapshot_attempted and ws is not None and ws.root.is_dir():
+    if record.benchmark and not snapshot_attempted and ws is not None and ws.root.is_dir():
         line_ref = f"agents/{record.agent_id}"
         try:
             base_branch = str(record.stage.get("base_branch") or "")
@@ -6540,6 +7047,15 @@ def _ending_comment(record: RunRecord, ending: str) -> str:
             f"{RELEASE_MARKER}\nPull request {record.pr_url} was closed without "
             f"merging; run `{record.run_id}` ended. Claim released — the lane "
             f"retries up to {MAX_STEWARD_ATTEMPTS} total attempts, then waits "
+            "for a human."
+        )
+    from outerloop.study import MAX_STUDY_ATTEMPTS, is_study_record
+
+    if is_study_record(record):
+        return (
+            f"{RELEASE_MARKER}\nPull request {record.pr_url} was closed without "
+            f"merging; study run `{record.run_id}` ended. Claim released — the lane "
+            f"retries up to {MAX_STUDY_ATTEMPTS} total attempts, then waits "
             "for a human."
         )
     return (

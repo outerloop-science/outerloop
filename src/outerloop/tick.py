@@ -186,6 +186,7 @@ class TickReport:
     intake: tuple[str, str] = ("", "")  # (issue tag, job_id) when one was claimed
     self_initiated: tuple[str, str] = ("", "")  # (benchmark, job_id) when one launched
     steward: tuple[str, str] = ("", "")  # (issue tag, job_id) when a stewardship launched
+    study: tuple[str, str] = ("", "")  # (issue tag, job_id) when a study launched
     disk: tuple[str, ...] = ()  # preflight warnings (home entries are warn-only)
     launch_blocked: bool = False  # disk preflight or operator hold turned launch lanes off
     shed: tuple[str, ...] = ()  # ended runs whose workspaces housekeeping removed
@@ -768,10 +769,13 @@ def _merge_blessed_pr(
 
     def why_not(record: RunRecord, pr: dict, dial: str, tip: str, contains_base: bool) -> str:
         """Return the first reason this PR cannot be merged now, or "" when it can."""
+        from outerloop.study import is_study_record
+
         head = str((pr.get("head") or {}).get("sha", ""))
         checks = (
             (record.state != PARKED, "the run is not parked"),
             (record.agent_id.startswith("steward"), "a steward's PR is a human's to merge"),
+            (is_study_record(record), "a study PR is a human's to merge"),
             (
                 not record.auto_blessed_head,
                 "no head was blessed at publish"
@@ -1456,7 +1460,15 @@ def service_research_log(
             report = report_path.read_text()
         except OSError:
             continue
-        outcome = record.ending or ("improved" if record.state == PARKED else "ended")
+        from outerloop.study import is_study_record
+
+        outcome = record.ending or (
+            "studied"
+            if is_study_record(record) and record.state == PARKED
+            else "improved"
+            if record.state == PARKED
+            else "ended"
+        )
         if _publish_ledger_entry(github, spec.target, root, record, outcome, report, marker, state):
             published += 1
     return published
@@ -2198,8 +2210,29 @@ def tick(
             if launch_ok and intake_job is None and contract is not None
             else None
         )
+        study_job = (
+            service_study(
+                root,
+                github,
+                compute,
+                spec,
+                now,
+                contract,
+                dry_run=service_dry_run,
+                records=tick_records,
+                author_errors=author_errors,
+            )
+            if launch_ok and intake_job is None and steward_job is None and contract is not None
+            else None
+        )
         self_job = None
-        if launch_ok and intake_job is None and steward_job is None and contract is not None:
+        if (
+            launch_ok
+            and intake_job is None
+            and steward_job is None
+            and study_job is None
+            and contract is not None
+        ):
             try:
                 self_job = service_self_initiated(
                     root,
@@ -2224,6 +2257,7 @@ def tick(
             disk_health.warnings(),
             not launch_ok,
             steward_job,
+            study_job,
         )
     # The coalesce marker is stamped by the CALLER at real completion time (see
     # main / mark_tick_complete) — not here with the start-of-tick `now`, which
@@ -2319,6 +2353,7 @@ def replace_report(
     disk_warnings: list[str] | None = None,
     launch_blocked: bool = False,
     steward_job: tuple[str, str] | None = None,
+    study_job: tuple[str, str] | None = None,
 ) -> TickReport:
     from dataclasses import replace as dc_replace
 
@@ -2329,6 +2364,7 @@ def replace_report(
         disk=tuple(disk_warnings or ()),
         launch_blocked=launch_blocked,
         steward=steward_job or ("", ""),
+        study=study_job or ("", ""),
     )
 
 
@@ -2368,7 +2404,9 @@ def pick_self_initiated(
     counts toward cooldown with a crash-loop floor, so alternating
     pre-record failures can't ping-pong every tick (terra #172 r2/r3).
     """
-    mine = [r for r in records if r.target == target]
+    from outerloop.study import is_study_record
+
+    mine = [r for r in records if r.target == target and not is_study_record(r)]
 
     def stranded(r: RunRecord) -> bool:
         return r.state == RUNNING and now - max(r.updated, r.created) > STRANDED_RUNNING_S
@@ -2495,7 +2533,7 @@ def list_pendings(root: Path, target: str) -> list[tuple[str, dict[str, Any]]]:
         if name == stem:
             agent = ""
         elif name.startswith(stem + "@") and re.fullmatch(
-            r"(?:agent|intake)-\d+", name[len(stem) + 1 :]
+            r"(?:agent|intake|study)-\d+", name[len(stem) + 1 :]
         ):
             agent = name[len(stem) + 1 :]
         else:
@@ -2510,16 +2548,26 @@ def list_pendings(root: Path, target: str) -> list[tuple[str, dict[str, Any]]]:
 
 
 def write_pending(
-    root: Path, target: str, benchmark: str, job_id: str, now: float, agent: str = ""
+    root: Path,
+    target: str,
+    benchmark: str,
+    job_id: str,
+    now: float,
+    agent: str = "",
+    issue_number: int = 0,
 ) -> None:
     path = _pending_path(root, target, agent)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".tmp")
-    tmp.write_text(
-        json.dumps(
-            {"benchmark": benchmark, "job_id": job_id, "submitted_at": now, "agent_id": agent}
-        )
-    )
+    payload: dict[str, object] = {
+        "benchmark": benchmark,
+        "job_id": job_id,
+        "submitted_at": now,
+        "agent_id": agent,
+    }
+    if issue_number:
+        payload["issue_number"] = issue_number
+    tmp.write_text(json.dumps(payload))
     os.replace(tmp, path)
 
 
@@ -2995,11 +3043,17 @@ def service_self_initiated(
         assert width is not None
         # WIDTH: every live pending marker occupies a slot; landed ones
         # clear; dead ones become per-benchmark tombstones and free theirs.
+        from outerloop.study import STUDY_AGENT_PREFIX, is_study_record
+
         occupied: set[str] = set()
         live_pendings: list[tuple[str, float]] = []
         nonslot_busy = False
         for agent, pending in list_pendings(root, spec.target):
             marker_agent = "" if not pending.get("agent_id") else agent
+            if marker_agent.startswith(STUDY_AGENT_PREFIX) or str(
+                pending.get("benchmark", "")
+            ).startswith("study:"):
+                continue  # studies have their own concurrency and weekly caps
             submitted_at = float(pending["submitted_at"])
             # A slotted marker lands only when ITS OWN record appears —
             # matching on target+time alone would let a sibling slot's
@@ -3030,7 +3084,7 @@ def service_self_initiated(
                 clear_pending(root, spec.target, marker_agent)
         stranded_cutoff = now - STRANDED_RUNNING_S
         for r in records:
-            if r.target == spec.target and r.state != ENDED:
+            if r.target == spec.target and r.state != ENDED and not is_study_record(r):
                 if r.state == RUNNING and max(r.updated, r.created) <= stranded_cutoff:
                     continue  # stranded: pick ignores it, so must occupancy
                 occupied.add(r.agent_id)
@@ -3159,11 +3213,28 @@ def service_steward(
         # must not fly alongside a solver climb or another stewardship.
         if records is None:
             records = list_runs(root)
+        live_pending_issues: set[int] = set()
+        for _, pending in list_pendings(root, target):
+            submitted_at = float(pending.get("submitted_at", 0.0))
+            landed = _pending_landed(pending, records, target)
+            expired = now - submitted_at > PENDING_TTL_S
+            alive = _holder_alive(compute, str(pending.get("job_id", "")))
+            if not landed and (alive is True or (not expired and alive is not False)):
+                issue_no = int(pending.get("issue_number") or 0)
+                if issue_no:
+                    live_pending_issues.add(issue_no)
         # reconcile first: killed jobs never post their own release — and
         # BEFORE the outage pause below, because a claim orphaned by the
         # very session the outage killed must not stay held all cooldown
         # (reconciliation is model-free bookkeeping; only spawning pauses)
-        release_orphaned_claims(github, target, records, now, bot_login=spec.bot_login)
+        release_orphaned_claims(
+            github,
+            target,
+            records,
+            now,
+            bot_login=spec.bot_login,
+            live_pending_issues=live_pending_issues,
+        )
         paused = outage_active(root, now, role="steward")
         if paused:
             log.info("steward lane paused (api outage: %s)", paused)
@@ -3204,12 +3275,12 @@ def service_steward(
             return None
         if dry_run:
             return (f"steward-issue-{task.number}", "dry-run")
-        from outerloop.intake import CLAIM_MARKER, issue_hypothesis
+        from outerloop.intake import CLAIM_MARKER, issue_hypothesis, lane_marker
 
         github.comment(
             target,
             task.number,
-            f"{CLAIM_MARKER}\nClaimed by the steward for benchmark "
+            f"{CLAIM_MARKER}\n{lane_marker('steward')}\nClaimed by the steward for benchmark "
             f"`{task.benchmark}`; a run is queued and a report will follow here.",
         )
         import base64 as _b64
@@ -3267,11 +3338,242 @@ def service_steward(
                     f"a later tick will retry this work order.",
                 )
             raise
-        write_pending(root, target, f"steward:{task.benchmark}", job_id, now)
+        write_pending(
+            root, target, f"steward:{task.benchmark}", job_id, now, issue_number=task.number
+        )
         log.info("steward issue #%s claimed for job %s", task.number, job_id)
         return (f"steward-issue-{task.number}", job_id)
     except Exception as exc:  # the steward lane must not break the tick
         log.warning("steward pass failed: %s", exc)
+        return None
+
+
+def service_study(
+    root: Path,
+    github: Any,
+    compute: Compute,
+    spec: ServiceSpec,
+    now: float,
+    contract: Any,
+    dry_run: bool = False,
+    records: list[RunRecord] | None = None,
+    author_errors: set[str] | None = None,
+) -> tuple[str, str] | None:
+    """The study lane: claim at most ONE labeled study work-order issue per tick
+    and submit a study job when `contract.study` is configured, respecting
+    `contract.study.budgets.max_active_studies`, study's `runs_per_week`, and
+    global operator limits."""
+    from outerloop.study import (
+        STUDY_AGENT_PREFIX,
+        is_study_record,
+        pick_study_issue,
+        release_orphaned_study_claims,
+        study_runs_per_week,
+    )
+
+    author_errors = author_errors if author_errors is not None else set()
+    target = spec.target
+    if not target or getattr(contract, "study", None) is None:
+        return None
+    study_cfg = contract.study
+    operator = read_limits(root)
+    global_cap = operator.value(target, "max_active_attempts")
+    if global_cap == 0:
+        return None
+    try:
+        if records is None:
+            records = list_runs(root)
+
+        occupied_study: set[str] = set()
+        total_active = 0
+        live_pending_issues: set[int] = set()
+        week_ago = now - 7 * 24 * 3600
+        queued_study_week = 0
+        for agent, pending in list_pendings(root, target):
+            marker_agent = str(pending.get("agent_id") or agent)
+            submitted_at = float(pending.get("submitted_at", 0.0))
+            landed = _pending_landed(pending, records, target)
+            expired = now - submitted_at > PENDING_TTL_S
+            alive = _holder_alive(compute, str(pending.get("job_id", "")))
+            if landed:
+                if marker_agent.startswith(STUDY_AGENT_PREFIX):
+                    clear_pending(root, target, marker_agent)
+                continue
+            if alive is True or (not expired and alive is not False):
+                total_active += 1
+                issue_no = int(pending.get("issue_number") or 0)
+                if issue_no:
+                    live_pending_issues.add(issue_no)
+                if marker_agent.startswith(STUDY_AGENT_PREFIX):
+                    occupied_study.add(marker_agent)
+                    if submitted_at >= week_ago:
+                        queued_study_week += 1
+            elif marker_agent.startswith(STUDY_AGENT_PREFIX):
+                clear_pending(root, target, marker_agent)
+
+        release_orphaned_study_claims(
+            github,
+            target,
+            records,
+            now,
+            contract,
+            bot_login=spec.bot_login,
+            live_pending_issues=live_pending_issues,
+        )
+        paused = outage_active(root, now, role="solver")
+        if paused:
+            log.info("study lane paused (api outage: %s)", paused)
+            return None
+
+        study_week_used = queued_study_week
+        for r in records:
+            if r.target != target:
+                continue
+            if is_study_record(r) and r.created >= week_ago:
+                study_week_used += 1
+            if r.state == ENDED:
+                continue
+            total_active += 1
+            # Only RUNNING or experiment-sleeping studies occupy `max_active_studies`;
+            # an open study PR waiting on a human does not block new studies.
+            if is_study_record(r) and (r.state == RUNNING or not r.pr_url):
+                occupied_study.add(r.agent_id)
+
+        if study_week_used >= study_runs_per_week(contract):
+            return None
+        max_studies = int(study_cfg.budgets.max_active_studies)
+        if len(occupied_study) >= max_studies:
+            return None
+        if global_cap is not None and total_active >= global_cap:
+            return None
+
+        if (
+            study_cfg.budgets.gpus > 0
+            and spec.has_lanes
+            and not spec.gpu_partition
+            and target not in spec.gpu_lanes
+        ):
+            log.error(
+                "study not launched: contract.study asks for %d GPU(s) but no GPU lane "
+                "is configured (set OUTERLOOP_GPU_PARTITION)",
+                study_cfg.budgets.gpus,
+            )
+            return None
+
+        slot = next(
+            (
+                f"{STUDY_AGENT_PREFIX}{i:02d}"
+                for i in range(1, max_studies + 1)
+                if f"{STUDY_AGENT_PREFIX}{i:02d}" not in occupied_study
+            ),
+            None,
+        )
+        while slot is not None and _claim_author_error(spec, slot, author_errors):
+            occupied_study.add(slot)
+            slot = next(
+                (
+                    f"{STUDY_AGENT_PREFIX}{i:02d}"
+                    for i in range(1, max_studies + 1)
+                    if f"{STUDY_AGENT_PREFIX}{i:02d}" not in occupied_study
+                ),
+                None,
+            )
+        if slot is None:
+            return None
+
+        task = pick_study_issue(github, target, contract, spec.bot_login)
+        if task is None:
+            return None
+
+        if dry_run:
+            return (f"study-issue-{task.number}", "dry-run")
+
+        from outerloop.intake import CLAIM_MARKER, lane_marker
+
+        github.comment(
+            target,
+            task.number,
+            f"{CLAIM_MARKER}\n{lane_marker('study')}\nClaimed by the study lane "
+            f"(`{slot}`, slug `{task.study_slug}`); a run is queued and a report will follow here.",
+        )
+        import base64 as _b64
+
+        order_text = f"{task.title}\n\n{task.body}".strip()
+        work_order_b64 = _b64.b64encode(order_text.encode()).decode()
+        study_limits = _selected_author_limits(spec, slot, study_cfg.budgets) or effective_limits(
+            study_cfg.budgets
+        )
+        job_minutes = min(study_limits.attempt_job_minutes, spec.max_job_minutes)
+        argv = [
+            *_interpreter(spec.home),
+            "-m",
+            "outerloop.study",
+            "--target",
+            target,
+            "--run-root",
+            str(spec.run_root),
+            "--agent-id",
+            slot,
+            "--study-slug",
+            task.study_slug,
+            *_containment(spec.image),
+            "--issue",
+            str(task.number),
+            "--work-order-b64",
+            work_order_b64,
+            "--account",
+            spec.account,
+            "--partition",
+            spec.partition,
+            "--gpu-partition",
+            spec.gpu_partition,
+            "--gpu-account",
+            spec.gpu_account,
+            *_climb_limit_argv(study_limits, job_minutes),
+            *_climb_author_argv(spec, slot, study_limits),
+        ]
+        if spec.pat_file:
+            argv += ["--pat-file", spec.pat_file]
+        try:
+            job_id = submit(
+                root,
+                target,
+                compute,
+                JobSpec(
+                    job_name=f"study-issue-{task.number}",
+                    account=spec.account,
+                    qos=spec.qos,
+                    partition=spec.job_partition or spec.partition,
+                    time_minutes=job_minutes,
+                    command=_flight_command(spec.home, f"study-issue-{task.number}", now, argv),
+                    cpus=4,
+                    mem="8G",
+                ),
+            )
+        except Exception:
+            from outerloop.intake import RELEASE_MARKER
+
+            with contextlib.suppress(Exception):
+                github.comment(
+                    target,
+                    task.number,
+                    f"{RELEASE_MARKER}\nSubmission failed; claim released — "
+                    "a later tick will retry this study work order.",
+                )
+            raise
+        write_pending(
+            root,
+            target,
+            f"study:{task.study_slug}",
+            job_id,
+            now,
+            agent=slot,
+            issue_number=task.number,
+        )
+        log.info("study issue #%s claimed for job %s (%s)", task.number, job_id, slot)
+        return (f"study-issue-{task.number}", job_id)
+    except Exception as exc:
+        log.warning("study pass failed: %s", exc)
         return None
 
 
@@ -3456,7 +3758,9 @@ class JobWakeDispatcher:
 
     def dispatch(self, record: RunRecord, reason: str) -> str:
         from outerloop.rebind import requested
+        from outerloop.study import is_study_record
 
+        is_study = is_study_record(record)
         rebinding = requested(self.spec.run_root, record.run_id)
         argv = [
             *_interpreter(self.spec.home),
@@ -3477,7 +3781,7 @@ class JobWakeDispatcher:
             self.spec.gpu_account,
             # the wake runs the SAME verification panel as the fresh climb, so a
             # dispatched improvement is verified before it is published.
-            *_climb_panel_argv(self.spec),
+            *([] if is_study else _climb_panel_argv(self.spec)),
             # session budget for the depth-axis REVISION (a blocking panel
             # finding wakes the author to revise).
             *(
@@ -3488,7 +3792,7 @@ class JobWakeDispatcher:
         ]
         panel_skip = (
             _panel_preflight_error(self.spec, record=record)
-            if self.spec.panel.strip() and not rebinding
+            if not is_study and self.spec.panel.strip() and not rebinding
             else ""
         )
         if panel_skip:
@@ -3910,7 +4214,7 @@ def main() -> int:
         mark_tick_complete(args.root, report, time.time())
         log.info(
             "tick done: paused=%s coalesced=%s swept=%d woken=%d deferred=%d reaped=%d stuck=%d "
-            "impl_ended=%s review_ended=%s intake=%s self_initiated=%s steward=%s "
+            "impl_ended=%s review_ended=%s intake=%s self_initiated=%s steward=%s study=%s "
             "disk=%s launch_blocked=%s shed=%d",
             report.paused,
             report.coalesced,
@@ -3924,6 +4228,7 @@ def main() -> int:
             report.intake,
             report.self_initiated,
             report.steward,
+            report.study,
             report.disk or "ok",
             report.launch_blocked,
             len(report.shed),
