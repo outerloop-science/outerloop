@@ -3330,10 +3330,11 @@ def test_study_cli_run_id_includes_agent_id_and_target_hash(
 def test_study_report_template_requires_covering_prefix_for_all_slugs() -> None:
     # A narrow scope like reports/study/ cannot satisfy reports/<study>/README.md
     # when an issue-derived slug resolves to reports/issue-40/README.md.
+    # Keep index_file inside reports/study/ so ONLY the template fails coverage.
     narrow = STUDY_CONTRACT.replace(
         "allowed: [src/model/, reports/]", "allowed: [src/model/, reports/study/]"
-    )
-    with pytest.raises(ScopeError, match=r"not covered by study\.scope\.allowed"):
+    ).replace("index_file: reports/README.md", "index_file: reports/study/index.md")
+    with pytest.raises(ScopeError, match=r"reports/<study>/README\.md.*not covered"):
         load_contract(narrow, "owner/repo")
 
     # Root-level placeholder without a covering directory is also rejected.
@@ -3341,8 +3342,110 @@ def test_study_report_template_requires_covering_prefix_for_all_slugs() -> None:
     with pytest.raises(ScopeError, match=r"not covered by study\.scope\.allowed"):
         load_contract(root_placeholder, "owner/repo")
 
+    # Normalized-away placeholder (reports/<study>/../README.md -> reports/README.md)
+    # must validate cleanly without raising StopIteration.
+    collapsed = STUDY_CONTRACT.replace("reports/<study>/README.md", "reports/<study>/../README.md")
+    assert load_contract(collapsed, "owner/repo").study is not None
+
     # Parent directory reports/ covers every possible slug.
     assert load_contract(STUDY_CONTRACT, "owner/repo").study is not None
+
+
+def test_study_pr_followup_sleep_gate_failure_allows_subsequent_review_wake(
+    tmp_path: Path,
+) -> None:
+    bare = _seed_study_repo(tmp_path)
+    forge = FakeStudyForge(bare=bare)
+    run_root = tmp_path / "runs-root"
+    compute = _FakeCompute()
+    dispatch = DispatchSettings(compute=compute, image="", account="", partition="")  # type: ignore[arg-type]
+
+    first = live_study(
+        config=StudyRunConfig(target="owner/repo", bot_login=BOT, study_slug="pr-gate"),
+        run_root=run_root,
+        run_id="study-pr-gate-1",
+        harness=FakeStudyHarness(
+            edits={
+                "reports/pr-gate/README.md": "# Report v1\n",
+                "reports/pr-gate/tables.md": "| a | 1 |\n",
+                "reports/README.md": "# Studies\n| pr-gate | ok |\n",
+            },
+        ),
+        evaluator=FakeStudyEvaluator(),
+        github=forge,  # type: ignore[arg-type]
+        bot_auth=None,
+        now=1000.0,
+    )
+    assert first.outcome == "studied" and first.pr_url
+
+    # Follow-up review wake launches an experiment job and parks in author-sleep.
+    parked_res = resume_run(
+        run_root,
+        "study-pr-gate-1",
+        dispatch=dispatch,
+        github=forge,  # type: ignore[arg-type]
+        bot_auth=None,
+        now=1200.0,
+        harness=FakeStudyHarness(
+            edits={},
+            edits_on_resume={"reports/pr-gate/README.md": "# Report v2 wip\n"},
+            syscalls_on_resume={
+                "type": "sleep",
+                "launches": [
+                    {
+                        "name": "followup-cell",
+                        "command": "echo 'ok'",
+                        "minutes": 5,
+                        "artifacts": [],
+                        "why": "PR review ablation",
+                    }
+                ],
+            },
+        ),
+        spec=study_spec(),
+        study_evaluator=FakeStudyEvaluator(),
+    )
+    assert parked_res.outcome == "parked"
+
+    # Follow-up wakes, edits workspace, and fails the study gate (verify command fails).
+    failed_res = resume_run(
+        run_root,
+        "study-pr-gate-1",
+        dispatch=dispatch,
+        github=forge,  # type: ignore[arg-type]
+        bot_auth=None,
+        now=1400.0,
+        harness=FakeStudyHarness(
+            edits={},
+            edits_on_resume={"reports/pr-gate/README.md": "# Report v2 broken\n"},
+            syscalls_on_resume={"type": "sleep", "submit": True, "report": "v2 broken"},
+        ),
+        spec=study_spec(),
+        study_evaluator=FakeStudyEvaluator(should_fail=True),
+    )
+    assert failed_res.outcome == "study-gate-failed"
+    rec = load_record(run_root, "study-pr-gate-1")
+    assert rec.state == PARKED
+    assert not rec.stage.get("syscall_launches")
+
+    # Next review wake MUST NOT abort with WorkspaceDrift; author fixes and publishes cleanly.
+    fixed_res = resume_run(
+        run_root,
+        "study-pr-gate-1",
+        dispatch=dispatch,
+        github=forge,  # type: ignore[arg-type]
+        bot_auth=None,
+        now=1600.0,
+        harness=FakeStudyHarness(
+            edits={},
+            edits_on_resume={"reports/pr-gate/README.md": "# Report v2 fixed\n"},
+            syscalls_on_resume={"type": "sleep", "submit": True, "report": "v2 fixed"},
+        ),
+        spec=study_spec(),
+        study_evaluator=FakeStudyEvaluator(),
+    )
+    assert fixed_res.outcome == "studied"
+    assert load_record(run_root, "study-pr-gate-1").state == PARKED
 
 
 def test_study_pr_followup_sleep_checks_workspace_drift(tmp_path: Path) -> None:

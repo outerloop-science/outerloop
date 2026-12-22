@@ -852,8 +852,8 @@ def load_contract(text: str, target_repo: str) -> Contract:
                     raise ScopeError(
                         f"study report path {entry!r} overlaps the record ledger {str(rp)!r}"
                     )
-            if "<study>" in entry:
-                idx = next(i for i, part in enumerate(rp_norm.parts) if "<study>" in part)
+            idx = next((i for i, part in enumerate(rp_norm.parts) if "<study>" in part), None)
+            if idx is not None:
                 if idx == 0:
                     raise ScopeError(
                         f"study report path {entry!r} is not covered by study.scope.allowed"

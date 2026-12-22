@@ -1427,14 +1427,14 @@ def service_research_log(
     terminal report exists but carries no published marker gets archived on
     the `research-log` branch and a two-line pointer routed — to the run's
     claimed issue never (it already got the full finish post), else to the
-    rolling log issue whose number is CACHED in the state dir (no 300-issue
-    pagination scan, no duplicate creation, and no substring hijacking of
-    unrelated open issues). Running in the single tick also removes the
-    concurrent-first-archive races by construction. The pointer posts only
-    AFTER a successful archive (no dead links); the marker is written only
-    after full success, so a crashed publish retries next tick. Runs ended
-    before the feature's first pass are marker-stamped silently (no
-    backfill spam).
+    rolling log issue whose number is CACHED in the state dir (the cached issue
+    number avoids repeated searches when available, prevents duplicate creation,
+    and avoids substring hijacking of unrelated open issues). Running in the
+    single tick also removes the concurrent-first-archive races by construction.
+    The pointer posts only AFTER a successful archive (no dead links); the
+    marker is written only after full success, so a crashed publish retries
+    next tick. Runs ended before the feature's first pass are marker-stamped
+    silently (no backfill spam).
     """
     if records is None:
         records = list_runs(root)
@@ -1575,9 +1575,9 @@ def _publish_ledger_entry(
             log_issue = github.create_issue(
                 target,
                 "Research log",
-                f"{RESEARCH_LOG_MARKER}\nOne two-line comment per finished "
-                f"outerloop run — full reports live on the {reports_ref} "
-                "branch. Runs claimed from an issue post directly on that issue.",
+                f"{RESEARCH_LOG_MARKER}\nThis issue contains links to self-initiated "
+                "run reports; runs claimed from an issue post their results there "
+                f"instead, and full reports are stored on the {reports_ref} branch.",
             )
         if log_issue:
             with contextlib.suppress(OSError):
