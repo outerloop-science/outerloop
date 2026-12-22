@@ -63,6 +63,15 @@ jobs:
    `OPENAI_REVIEWER_KEY` with your OpenAI key. A dedicated, spend-capped
    key is strongly recommended.
 
+4. On a public repository, allow `pull_request_target` for this workflow.
+   GitHub blocks that event on public repositories by default, and the run
+   then fails at startup with no log. Add an Actions policy that targets
+   `.github/workflows/review.yml` and allows the `pull_request_target`
+   event, either in the repository settings or through the REST API
+   (`POST /repos/{owner}/{repo}/actions/policies`). GitHub's
+   [guide](https://gh.io/securely-using-pull_request_target) explains the
+   default. Private repositories need no policy.
+
 Open a pull request and a review appears within a minute or two. The same
 file ships as [`examples/review.yml`](https://github.com/outerloop-science/outerloop/blob/main/examples/review.yml).
 The reviewer runs on Codex with the model Outerloop pins for it. A release
@@ -136,7 +145,8 @@ Open the workflow run and read the log. The reviewer logs why it stopped,
 for example a missing key, a skipped PR or a model refusal, and always exits
 successfully so your PR stays green. A skipped round on a bot PR or an
 opted-out PR is normal silence; a could-not-run stub on the PR names the
-opinion that failed.
+opinion that failed. A run that fails at startup with no log, on a public
+repository, needs the `pull_request_target` policy from step 4.
 
 ## The weekly maintenance digest
 
