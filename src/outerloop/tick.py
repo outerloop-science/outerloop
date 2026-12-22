@@ -1426,15 +1426,15 @@ def service_research_log(
     the direct live terminal, steward): any run of this target whose
     terminal report exists but carries no published marker gets archived on
     the `research-log` branch and a two-line pointer routed — to the run's
-    claimed issue never (it already got the full finish post), else to an
-    open order issue naming the benchmark, else to the rolling log issue
-    whose number is CACHED in the state dir (no 300-issue pagination scan,
-    no duplicate creation). Running in the single tick also removes the
-    concurrent-first-archive races by construction. The pointer posts only
-    AFTER a successful archive (no dead links); the marker is written only
-    after full success, so a crashed publish retries next tick. Runs ended
-    before the feature's first pass are marker-stamped silently (no
-    backfill spam).
+    claimed issue never (it already got the full finish post), else to the
+    rolling log issue whose number is CACHED in the state dir (the cached issue
+    number avoids repeated searches when available, prevents duplicate creation,
+    and avoids substring hijacking of unrelated open issues). Running in the
+    single tick also removes the concurrent-first-archive races by construction.
+    The pointer posts only AFTER a successful archive (no dead links); the
+    marker is written only after full success, so a crashed publish retries
+    next tick. Runs ended before the feature's first pass are marker-stamped
+    silently (no backfill spam).
     """
     if records is None:
         records = list_runs(root)
@@ -1551,59 +1551,46 @@ def _publish_ledger_entry(
         if record.issue_number:
             _mark("done")  # the claimed issue already received the full finish
             return True
-        bench = record.benchmark.casefold()
-        posted = False
-        if bench:
+        cache = _ledger_issue_cache(root, target)
+        log_issue = 0
+        with contextlib.suppress(OSError, ValueError):
+            log_issue = int(cache.read_text().strip())
+        if not log_issue:
+            # cache miss (first use, or a lost/failed cache write): find
+            # the rolling issue by its marker BEFORE creating another —
+            # the cache is a fast path, never the source of truth
+            # (terra #170 r5: a failed cache write must not duplicate
+            # the rolling issue)
             for issue in github.list_open_issues(target):
-                text = f"{issue.get('title', '')}\n{issue.get('body') or ''}"
-                if has_marker(text, "research-log") or issue.get("pull_request"):
-                    continue
-                if bench in text.casefold():
-                    github.comment(target, int(issue["number"]), line)
-                    posted = True
+                if has_marker(str(issue.get("body") or ""), "research-log"):
+                    log_issue = int(issue.get("number", 0))
                     break
-        if not posted:
-            cache = _ledger_issue_cache(root, target)
-            log_issue = 0
-            with contextlib.suppress(OSError, ValueError):
-                log_issue = int(cache.read_text().strip())
-            if not log_issue:
-                # cache miss (first use, or a lost/failed cache write): find
-                # the rolling issue by its marker BEFORE creating another —
-                # the cache is a fast path, never the source of truth
-                # (terra #170 r5: a failed cache write must not duplicate
-                # the rolling issue)
-                for issue in github.list_open_issues(target):
-                    if has_marker(str(issue.get("body") or ""), "research-log"):
-                        log_issue = int(issue.get("number", 0))
-                        break
-            if not log_issue:
-                _, reports_link = github.ref_for(target, "tree", f"{RESEARCH_LOG_BRANCH}/reports")
-                reports_ref = (
-                    f"[`{RESEARCH_LOG_BRANCH}`]({reports_link})"
-                    if reports_link
-                    else f"`{RESEARCH_LOG_BRANCH}`"
-                )
-                log_issue = github.create_issue(
-                    target,
-                    "Research log",
-                    f"{RESEARCH_LOG_MARKER}\nOne two-line comment per finished "
-                    f"outerloop run — full reports live on the {reports_ref} "
-                    "branch. Results relevant to an open order issue are posted "
-                    "there instead.",
-                )
-            if log_issue:
+        if not log_issue:
+            _, reports_link = github.ref_for(target, "tree", f"{RESEARCH_LOG_BRANCH}/reports")
+            reports_ref = (
+                f"[`{RESEARCH_LOG_BRANCH}`]({reports_link})"
+                if reports_link
+                else f"`{RESEARCH_LOG_BRANCH}`"
+            )
+            log_issue = github.create_issue(
+                target,
+                "Research log",
+                f"{RESEARCH_LOG_MARKER}\nThis issue contains links to self-initiated "
+                "run reports; runs claimed from an issue post their results there "
+                f"instead, and full reports are stored on the {reports_ref} branch.",
+            )
+        if log_issue:
+            with contextlib.suppress(OSError):
+                cache.write_text(str(log_issue))
+            try:
+                github.comment(target, log_issue, line)
+            except Exception:
+                # a stale cached number (locked/deleted/transferred issue)
+                # must not stall delivery forever: drop the cache so the
+                # next pass re-discovers or re-creates (terra #170 r5)
                 with contextlib.suppress(OSError):
-                    cache.write_text(str(log_issue))
-                try:
-                    github.comment(target, log_issue, line)
-                except Exception:
-                    # a stale cached number (locked/deleted/transferred issue)
-                    # must not stall delivery forever: drop the cache so the
-                    # next pass re-discovers or re-creates (terra #170 r5)
-                    with contextlib.suppress(OSError):
-                        cache.unlink()
-                    raise
+                    cache.unlink()
+                raise
         _mark("done")  # write just proved out via the probe; failure = freak
         return True
     except Exception as exc:  # advisory ledger: never fail the tick

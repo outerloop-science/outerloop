@@ -852,11 +852,23 @@ def load_contract(text: str, target_repo: str) -> Contract:
                     raise ScopeError(
                         f"study report path {entry!r} overlaps the record ledger {str(rp)!r}"
                     )
-            sample = _fold(normalize_path(entry.replace("<study>", "study")))
-            if not any(sample == a or a in sample.parents for a in study_allowed_folded):
-                raise ScopeError(
-                    f"study report path {entry!r} is not covered by study.scope.allowed"
-                )
+            idx = next((i for i, part in enumerate(rp_norm.parts) if "<study>" in part), None)
+            if idx is not None:
+                if idx == 0:
+                    raise ScopeError(
+                        f"study report path {entry!r} is not covered by study.scope.allowed"
+                    )
+                prefix = _fold(PurePosixPath(*rp_norm.parts[:idx]))
+                if not any(prefix == a or a in prefix.parents for a in study_allowed_folded):
+                    raise ScopeError(
+                        f"study report path {entry!r} is not covered by study.scope.allowed"
+                    )
+            else:
+                sample = _fold(rp_norm)
+                if not any(sample == a or a in sample.parents for a in study_allowed_folded):
+                    raise ScopeError(
+                        f"study report path {entry!r} is not covered by study.scope.allowed"
+                    )
         for entry in contract.study.context_feeds:
             _context_feed_path(entry)
     return contract

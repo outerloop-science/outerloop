@@ -1736,13 +1736,31 @@ def _wake_author_sleep(
                     {"text": redact(note, secrets), "quoted_text": redact(result.note, secrets)},
                 ),
             )
+            re_parked = (
+                latest
+                if result.outcome == "session-outage"
+                else dc_replace(
+                    _clear_stage(latest, run_root),
+                    state=PARKED,
+                    resume_session_id=(
+                        (result.session.session_id if result.session else "")
+                        or latest.resume_session_id
+                    ),
+                )
+            )
             save_record(
                 run_root,
                 dc_replace(
-                    latest, wake_attempts=attempts, deadline=now + CHECKPOINT_SLEEP_SLACK_MIN * 60
+                    re_parked,
+                    wake_attempts=attempts,
+                    deadline=now + CHECKPOINT_SLEEP_SLACK_MIN * 60,
                 ),
                 now,
             )
+            if result.outcome != "session-outage":
+                for ref in drop_refs:
+                    if ref:
+                        drop_snapshot(ws, Snapshot(commit="", tree="", ref=ref))
             return AttemptOutcome(
                 run_id=run_id,
                 outcome=result.outcome,
@@ -1835,7 +1853,7 @@ def _wake_author_sleep(
     study_slug = str(record.stage.get("study_slug") or "study")
     if (
         is_study
-        and not record.pr_url
+        and (not record.pr_url or bool(record.stage.get("syscall_launches")))
         and not record.stage.get("capacity_wait")
         and record.stage.get("candidate_sha")
     ):
