@@ -1835,7 +1835,7 @@ def _wake_author_sleep(
     study_slug = str(record.stage.get("study_slug") or "study")
     if (
         is_study
-        and not record.pr_url
+        and (not record.pr_url or bool(record.stage.get("syscall_launches")))
         and not record.stage.get("capacity_wait")
         and record.stage.get("candidate_sha")
     ):

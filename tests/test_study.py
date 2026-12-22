@@ -3325,3 +3325,100 @@ def test_study_cli_run_id_includes_agent_id_and_target_hash(
 
     assert len(set(run_ids)) == 3
     assert all(len(rid) <= 128 for rid in run_ids)
+
+
+def test_study_report_template_requires_covering_prefix_for_all_slugs() -> None:
+    # A narrow scope like reports/study/ cannot satisfy reports/<study>/README.md
+    # when an issue-derived slug resolves to reports/issue-40/README.md.
+    narrow = STUDY_CONTRACT.replace(
+        "allowed: [src/model/, reports/]", "allowed: [src/model/, reports/study/]"
+    )
+    with pytest.raises(ScopeError, match=r"not covered by study\.scope\.allowed"):
+        load_contract(narrow, "owner/repo")
+
+    # Root-level placeholder without a covering directory is also rejected.
+    root_placeholder = STUDY_CONTRACT.replace("reports/<study>/README.md", "<study>/README.md")
+    with pytest.raises(ScopeError, match=r"not covered by study\.scope\.allowed"):
+        load_contract(root_placeholder, "owner/repo")
+
+    # Parent directory reports/ covers every possible slug.
+    assert load_contract(STUDY_CONTRACT, "owner/repo").study is not None
+
+
+def test_study_pr_followup_sleep_checks_workspace_drift(tmp_path: Path) -> None:
+    bare = _seed_study_repo(tmp_path)
+    forge = FakeStudyForge(bare=bare)
+    run_root = tmp_path / "runs-root"
+    compute = _FakeCompute()
+    dispatch = DispatchSettings(compute=compute, image="", account="", partition="")  # type: ignore[arg-type]
+
+    first = live_study(
+        config=StudyRunConfig(target="owner/repo", bot_login=BOT, study_slug="pr-drift"),
+        run_root=run_root,
+        run_id="study-pr-drift-1",
+        harness=FakeStudyHarness(
+            edits={
+                "reports/pr-drift/README.md": "# Report v1\n",
+                "reports/pr-drift/tables.md": "| a | 1 |\n",
+                "reports/README.md": "# Studies\n| pr-drift | ok |\n",
+            },
+        ),
+        evaluator=FakeStudyEvaluator(),
+        github=forge,  # type: ignore[arg-type]
+        bot_auth=None,
+        now=1000.0,
+    )
+    assert first.outcome == "studied" and first.pr_url
+
+    # Follow-up review wake launches an experiment job and parks in author-sleep.
+    parked_res = resume_run(
+        run_root,
+        "study-pr-drift-1",
+        dispatch=dispatch,
+        github=forge,  # type: ignore[arg-type]
+        bot_auth=None,
+        now=1200.0,
+        harness=FakeStudyHarness(
+            edits={},
+            edits_on_resume={"reports/pr-drift/README.md": "# Report v2 wip\n"},
+            syscalls_on_resume={
+                "type": "sleep",
+                "launches": [
+                    {
+                        "name": "followup-cell",
+                        "command": "echo 'ok'",
+                        "minutes": 5,
+                        "artifacts": [],
+                        "why": "PR review ablation",
+                    }
+                ],
+            },
+        ),
+        spec=study_spec(),
+        study_evaluator=FakeStudyEvaluator(),
+    )
+    assert parked_res.outcome == "parked"
+    rec = load_record(run_root, "study-pr-drift-1")
+    assert (
+        rec.pr_url and rec.stage.get("phase") == "author-sleep" and rec.stage.get("candidate_sha")
+    )
+
+    # Mutate the parked study PR workspace before the follow-up wake runs.
+    ws_path = run_root / "runs" / "study-pr-drift-1" / "ws"
+    (ws_path / "reports" / "pr-drift" / "README.md").write_text("# Externally tampered\n")
+
+    drifted = resume_run(
+        run_root,
+        "study-pr-drift-1",
+        dispatch=dispatch,
+        github=forge,  # type: ignore[arg-type]
+        bot_auth=None,
+        now=1500.0,
+        harness=FakeStudyHarness(edits={}),
+        spec=study_spec(),
+        study_evaluator=FakeStudyEvaluator(),
+    )
+    assert drifted.outcome == "attempt-error"
+    ended = load_record(run_root, "study-pr-drift-1")
+    assert ended.state == ENDED
+    assert "drifted" in (ended.ending_note or "").lower()

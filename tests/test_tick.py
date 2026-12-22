@@ -2296,17 +2296,24 @@ def test_research_log_first_pass_adopts_history_silently(tmp_path: Path) -> None
     assert _ledger_marker(tmp_path, "old-1").exists()  # adopted silently
 
 
-def test_research_log_publishes_once_and_routes_to_the_order_issue(tmp_path: Path) -> None:
+def test_research_log_publishes_once_and_routes_to_rolling_issue(tmp_path: Path) -> None:
     from outerloop.tick import _ledger_since, service_research_log
 
     _ledger_since(tmp_path, "org/yolo").write_text("1")  # past first pass
     _ended_run(tmp_path, "r-1")
-    gh = LedgerGitHub(issues=[{"number": 15, "title": "heldout_probe: order", "body": ""}])
+    # Unrelated open issues mentioning the benchmark name must not hijack the
+    # rolling research log (self-initiated runs always post to Research log).
+    gh = LedgerGitHub(
+        issues=[
+            {"number": 15, "title": "Study: heldout_probe ablations", "body": "heldout_probe"},
+        ]
+    )
     assert service_research_log(tmp_path, gh, _spec(), NOW) == 1
     ((path, content, branch),) = gh.files
     assert branch == "research-log" and path.endswith("-r-1.md") and "content" in content
+    assert gh.created == ["Research log"]
     ((num, line),) = gh.comments
-    assert num == 15 and "negative-result" in line and "research-log" in line
+    assert num == 91 and "negative-result" in line and "research-log" in line
     # idempotent: second pass publishes nothing
     assert service_research_log(tmp_path, gh, _spec(), NOW) == 0
 
