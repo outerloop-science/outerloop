@@ -3640,28 +3640,33 @@ def service_study(
             records = list_runs(root)
 
         occupied_study: set[str] = set()
+        active_studies = 0
         live_pending_issues: set[int] = set()
         week_ago = now - 7 * 24 * 3600
         queued_study_week = 0
         for agent, pending in list_pendings(root, target):
             marker_agent = str(pending.get("agent_id") or agent)
+            is_study_pending = str(pending.get("benchmark", "")).startswith("study:") or (
+                not pending.get("benchmark") and marker_agent.startswith(STUDY_AGENT_PREFIX)
+            )
             submitted_at = float(pending.get("submitted_at", 0.0))
             landed = _pending_landed(pending, records, target, agent_fallback=agent)
             expired = now - submitted_at > PENDING_TTL_S
             alive = _holder_alive(compute, str(pending.get("job_id", "")))
             if landed:
-                if marker_agent.startswith(STUDY_AGENT_PREFIX):
+                if is_study_pending:
                     clear_pending(root, target, marker_agent)
                 continue
             if alive is True or (not expired and alive is not False):
                 issue_no = int(pending.get("issue_number") or 0)
                 if issue_no:
                     live_pending_issues.add(issue_no)
-                if marker_agent.startswith(STUDY_AGENT_PREFIX):
+                if is_study_pending:
+                    active_studies += 1
                     occupied_study.add(marker_agent)
                     if submitted_at >= week_ago:
                         queued_study_week += 1
-            elif marker_agent.startswith(STUDY_AGENT_PREFIX):
+            elif is_study_pending:
                 clear_pending(root, target, marker_agent)
 
         release_orphaned_study_claims(
@@ -3690,12 +3695,13 @@ def service_study(
             if r.state == RUNNING and max(r.updated, r.created) <= stranded_cutoff:
                 continue
             if is_study_record(r) and _study_holds_slot(r, root=root, compute=compute, now=now):
+                active_studies += 1
                 occupied_study.add(r.agent_id)
 
         if study_week_used >= study_runs_per_week(contract):
             return None
         max_studies = int(study_cfg.budgets.max_active_studies)
-        if len(occupied_study) >= max_studies:
+        if active_studies >= max_studies:
             return None
         if global_cap is not None:
             total_active, _ = _active_global_attempts(root, target, records, compute, now)

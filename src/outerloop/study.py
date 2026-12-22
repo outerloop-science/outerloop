@@ -11,12 +11,10 @@ from __future__ import annotations
 
 import argparse
 import base64
-import contextlib
 import hashlib
 import logging
-import os
 import re
-import shutil
+import subprocess
 import tempfile
 import time
 from collections.abc import Sequence
@@ -28,7 +26,14 @@ from typing import Any, Protocol
 from outerloop.brief import cap, code_fence
 from outerloop.contract import Benchmark, Contract, normalize_path
 from outerloop.forge import Forge, forge_from_env, forge_identity
-from outerloop.github import TokenProvider, Workspace, bot_login_from_env, forget_filter_overrides
+from outerloop.github import (
+    SAFE_GIT_FLAGS,
+    GitError,
+    TokenProvider,
+    Workspace,
+    bot_login_from_env,
+    forget_filter_overrides,
+)
 from outerloop.harness import Harness, redact
 from outerloop.intake import (
     has_label,
@@ -263,29 +268,6 @@ def missing_required_files(
     return missing
 
 
-def _dir_digest(root: Path) -> str:
-    """Deterministic digest of a clean checkout (catches edits, additions, and symlinks)."""
-    h = hashlib.sha256()
-    for dirpath, dirnames, filenames in os.walk(root):
-        dirnames.sort()
-        filenames.sort()
-        rel_dir = Path(dirpath).relative_to(root)
-        for name in dirnames:
-            p = Path(dirpath) / name
-            if p.is_symlink():
-                h.update(f"SL:{rel_dir / name}:{os.readlink(p)}\0".encode())
-        for name in filenames:
-            p = Path(dirpath) / name
-            rel = str(rel_dir / name)
-            if p.is_symlink():
-                h.update(f"SL:{rel}:{os.readlink(p)}\0".encode())
-            else:
-                h.update(f"F:{rel}:".encode())
-                h.update(p.read_bytes())
-                h.update(b"\0")
-    return h.hexdigest()
-
-
 def run_study_gate(
     ws: Workspace,
     workspace: Path,
@@ -311,36 +293,52 @@ def run_study_gate(
         if evaluator is None:
             return (False, "verify_command configured but no evaluator provided")
         if candidate_sha:
-            # Verify the sealed candidate in a clean detached checkout so untracked
-            # or .gitignored files in the agent workspace cannot make verification pass.
+            # Verify the sealed candidate in an isolated standalone clone so untracked
+            # or .gitignored workspace files cannot make verification pass, while keeping
+            # a self-contained .git directory for commands that read Git metadata and
+            # allowing temp/ignored outputs (such as __pycache__ or a local .venv).
             with tempfile.TemporaryDirectory(
                 prefix=".study-verify-", dir=workspace.parent
             ) as tmp_dir:
                 clean_dir = Path(tmp_dir) / "candidate"
-                ws.git("worktree", "add", "--detach", str(clean_dir), candidate_sha)
+                subprocess.run(
+                    [
+                        "git",
+                        *SAFE_GIT_FLAGS,
+                        "clone",
+                        "--quiet",
+                        "--no-hardlinks",
+                        "--no-checkout",
+                        str(workspace),
+                        str(clean_dir),
+                    ],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
+                clean_ws = Workspace(root=clean_dir)
                 try:
-                    git_entry = clean_dir / ".git"
-                    if git_entry.is_file() or git_entry.is_symlink():
-                        git_entry.unlink()
-                    missing_clean = missing_required_files(
-                        clean_dir, changed, required, ws=ws, candidate_sha=candidate_sha
+                    clean_ws.git("rev-parse", "--verify", f"{candidate_sha}^{{commit}}")
+                except GitError:
+                    clean_ws.git("fetch", "--quiet", "--no-tags", str(workspace), candidate_sha)
+                clean_ws.git("checkout", "--quiet", "--detach", candidate_sha)
+                missing_clean = missing_required_files(
+                    clean_dir, changed, required, ws=clean_ws, candidate_sha=candidate_sha
+                )
+                if missing_clean:
+                    return (
+                        False,
+                        f"missing required report file(s): {', '.join(missing_clean)}",
                     )
-                    if missing_clean:
-                        return (
-                            False,
-                            f"missing required report file(s): {', '.join(missing_clean)}",
-                        )
-                    before = _dir_digest(clean_dir)
-                    try:
-                        evaluator.check(clean_dir, verify_cmd)
-                    except EvalError as exc:
-                        return (False, f"study verification command failed: {exc}")
-                    if _dir_digest(clean_dir) != before:
-                        return (False, "workspace content changed during study verification")
-                finally:
-                    shutil.rmtree(clean_dir, ignore_errors=True)
-                    with contextlib.suppress(Exception):
-                        ws.git("worktree", "prune")
+                try:
+                    evaluator.check(clean_dir, verify_cmd)
+                except EvalError as exc:
+                    return (False, f"study verification command failed: {exc}")
+                forget_filter_overrides(clean_dir)
+                try:
+                    clean_ws.git("diff", "--quiet", candidate_sha)
+                except GitError:
+                    return (False, "workspace content changed during study verification")
             return (True, f"Verification command (`{verify_cmd}`) passed contained.")
 
         def _tree_hash() -> str:
@@ -691,7 +689,9 @@ def main(argv: list[str] | None = None) -> int:
             args.study_slug or (f"issue-{args.issue}" if args.issue else "study"),
             "study",
         )
-        run_id = f"study-{slug}-{stamp}"
+        run_slug = slug[:32].rstrip("-") or "study"
+        target_tag = hashlib.sha256(args.target.encode()).hexdigest()[:6]
+        run_id = f"study-{run_slug}-{stamp}-{agent_id}-{target_tag}"
         work_order = (
             base64.b64decode(args.work_order_b64).decode()
             if args.work_order_b64

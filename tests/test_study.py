@@ -3136,3 +3136,192 @@ def test_sweep_reserves_study_and_global_capacity_before_waking_parked_study_pr(
     )
     assert ("study-pr-cap-1", "inbox") in rep3.woken
     assert woken_calls == [("study-pr-cap-1", "inbox messages")]
+
+
+def test_study_verify_allows_temp_files_and_git_metadata_in_isolated_clone(tmp_path: Path) -> None:
+    bare = _seed_study_repo(tmp_path)
+    forge = FakeStudyForge(bare=bare)
+    run_root = tmp_path / "runs-root"
+
+    git_heads: list[str] = []
+
+    class _PycacheAndGitEvaluator:
+        mutate_tracked: bool = False
+
+        def check(self, workspace: Path, command: str) -> None:
+            # Isolated standalone .git dir: git metadata works without sharing parent .git
+            assert (workspace / ".git").is_dir()
+            head = _git(workspace, "rev-parse", "HEAD").strip()
+            assert len(head) == 40
+            git_heads.append(head)
+            # Creating temp/ignored files (e.g. Python bytecode) must NOT fail verification
+            (workspace / "__pycache__").mkdir(exist_ok=True)
+            (workspace / "__pycache__" / "mod.pyc").write_bytes(b"\x00pyc")
+            (workspace / ".pytest_cache").mkdir(exist_ok=True)
+            (workspace / ".pytest_cache" / "state").write_text("ok\n")
+            if self.mutate_tracked:
+                (workspace / "reports" / "mut" / "README.md").write_text("tampered\n")
+
+    ev_ok = _PycacheAndGitEvaluator()
+    out_ok = live_study(
+        config=StudyRunConfig(target="owner/repo", bot_login=BOT, study_slug="gitmeta"),
+        run_root=run_root,
+        run_id="study-gitmeta-ok",
+        harness=FakeStudyHarness(
+            edits={
+                "reports/gitmeta/README.md": "# Report\n",
+                "reports/gitmeta/tables.md": "| a | 1 |\n",
+                "reports/README.md": "# Studies\n| gitmeta | ok |\n",
+            }
+        ),
+        evaluator=ev_ok,
+        github=forge,  # type: ignore[arg-type]
+        bot_auth=None,
+        now=1000.0,
+    )
+    assert out_ok.outcome == "studied"
+    assert len(git_heads) == 1
+
+    # Modifying a tracked file during verification is still caught
+    ev_mut = _PycacheAndGitEvaluator()
+    ev_mut.mutate_tracked = True
+    out_mut = live_study(
+        config=StudyRunConfig(target="owner/repo", bot_login=BOT, study_slug="mut"),
+        run_root=run_root,
+        run_id="study-gitmeta-mut",
+        harness=FakeStudyHarness(
+            edits={
+                "reports/mut/README.md": "# Report\n",
+                "reports/mut/tables.md": "| a | 1 |\n",
+                "reports/README.md": "# Studies\n| mut | ok |\n",
+            }
+        ),
+        evaluator=ev_mut,
+        github=forge,  # type: ignore[arg-type]
+        bot_auth=None,
+        now=1001.0,
+    )
+    assert out_mut.outcome == "study-gate-failed"
+
+
+def test_service_study_counts_reused_agent_id_runs_individually(tmp_path: Path) -> None:
+    # max_active_studies: 2 in STUDY_CONTRACT
+    c = load_contract(STUDY_CONTRACT, "owner/repo")
+    now = 1_700_000_000.0
+    spec = ServiceSpec(
+        target="owner/repo",
+        home=tmp_path,
+        run_root=tmp_path,
+        image="",
+        account="",
+        partition="",
+        gpu_partition="gpu",
+        bot_login=BOT,
+        panel="",
+    )
+    issue = {
+        "number": 105,
+        "title": "Third study",
+        "body": "Should wait.",
+        "user": {"login": "alice"},
+        "author_association": "OWNER",
+        "labels": [{"name": "outerloop:study"}],
+    }
+    forge = FakeStudyForge(bare=tmp_path, issues=[issue])
+    compute: Any = _FakeCompute()
+
+    # Two distinct slot-holding studies BOTH using agent_id="study-01" (reused slot)
+    woken_pr = RunRecord(
+        run_id="study-woken-pr",
+        target="owner/repo",
+        task_title="study: woken",
+        state=PARKED,
+        pr_url="https://example.test/owner/repo/pull/1",
+        agent_id="study-01",
+        experiment_job_id="777",
+        created=now - 200,
+        updated=now - 50,
+        stage={"role": "study", "phase": "author-sleep", "afterany": "afterany:777"},
+    )
+    newer_active = RunRecord(
+        run_id="study-newer-active",
+        target="owner/repo",
+        task_title="study: newer",
+        state=RUNNING,
+        agent_id="study-01",
+        created=now - 100,
+        updated=now - 10,
+        stage={"role": "study"},
+    )
+    assert (
+        service_study(
+            tmp_path, forge, compute, spec, now, c, dry_run=True, records=[woken_pr, newer_active]
+        )
+        is None
+    )
+
+
+def test_study_cli_run_id_includes_agent_id_and_target_hash(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from datetime import UTC, datetime
+
+    from outerloop import study as study_mod
+    from outerloop.attempt import AttemptOutcome
+    from outerloop.disk import MountHealth
+
+    key_file = tmp_path / "claude_key"
+    key_file.write_text("sk-claude-test\n")
+    key_file.chmod(0o600)
+    monkeypatch.setenv("OUTERLOOP_CLAUDE_KEY_FILE", str(key_file))
+    monkeypatch.delenv("OUTERLOOP_AUTHOR_ENDPOINT", raising=False)
+    monkeypatch.delenv("OUTERLOOP_AUTHOR_BACKEND", raising=False)
+    monkeypatch.setattr(
+        "outerloop.disk.check_mount",
+        lambda *_a, **_k: MountHealth(
+            path=str(tmp_path), writable=True, free_bytes=10**12, min_free_bytes=1
+        ),
+    )
+
+    fixed_now = datetime(2026, 12, 22, 12, 0, 0, tzinfo=UTC)
+
+    class _FixedDatetime(datetime):
+        @classmethod
+        def now(cls, tz: Any = None) -> Any:
+            return fixed_now
+
+    monkeypatch.setattr(study_mod, "datetime", _FixedDatetime)
+
+    forge = FakeStudyForge(bare=tmp_path)
+    monkeypatch.setattr(study_mod, "forge_from_env", lambda *_a, **_k: forge)
+
+    run_ids: list[str] = []
+
+    def fake_live_study(**kwargs: Any) -> AttemptOutcome:
+        run_ids.append(kwargs["run_id"])
+        return AttemptOutcome(run_id=kwargs["run_id"], outcome="studied", pr_url="", report_path="")
+
+    monkeypatch.setattr(study_mod, "live_study", fake_live_study)
+
+    for target, agent in [
+        ("owner/repo-a", "study-01"),
+        ("owner/repo-a", "study-02"),
+        ("owner/repo-b", "study-01"),
+    ]:
+        rc = study_mod.main(
+            [
+                "--target",
+                target,
+                "--run-root",
+                str(tmp_path),
+                "--agent-id",
+                agent,
+                "--study-slug",
+                "ablation",
+                "--uncontained",
+            ]
+        )
+        assert rc == 0
+
+    assert len(set(run_ids)) == 3
+    assert all(len(rid) <= 128 for rid in run_ids)
