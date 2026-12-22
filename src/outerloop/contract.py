@@ -12,6 +12,7 @@ rejects aliases, duplicate keys, and oversized documents.
 
 from __future__ import annotations
 
+import math
 import posixpath
 import re
 from collections.abc import Callable, Sequence
@@ -551,6 +552,13 @@ class StudyBudgets(_StrictModel):
     session_max_turns: int | None = Field(default=None, gt=0)
     session_minutes: int | None = Field(default=None, gt=0)
     attempt_job_minutes: int | None = Field(default=None, gt=0)
+
+    @field_validator("review_topup")
+    @classmethod
+    def _bounded_review_topup(cls, value: ReviewTopup | None) -> ReviewTopup | None:
+        if value is not None and (not math.isfinite(value.gpu_hours) or value.gpu_hours > 1000.0):
+            raise ValueError("study.budgets.review_topup.gpu_hours must be finite and <= 1000")
+        return value
 
 
 class StudyReport(_StrictModel):

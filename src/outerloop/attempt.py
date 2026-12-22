@@ -1700,6 +1700,8 @@ def _wake_author_sleep(
     )
     from outerloop.syscall import Launch as SyscallLaunch
 
+    eval_obj: Any = study_evaluator
+
     def _end(result: AttemptResult, drop_refs: list[str]) -> AttemptOutcome:
         if record.pr_url and result.outcome not in ("improved", "studied"):
             latest = load_record(run_root, run_id)
@@ -1772,6 +1774,7 @@ def _wake_author_sleep(
             issue_number=issue_number,
             line_ref=_line_ref_for(bench, config.agent_id),
             date=_utc_date(now),
+            study_evaluator=eval_obj,
         )
         # the park's snapshot is released only once the run has left PARKED:
         # a terminal whose record failed to save stays recoverable by a re-wake
@@ -2588,11 +2591,17 @@ def _log_line_snapshot(
 
 
 def _out_of_scope_working_tree(
-    ws: Workspace, contract: Contract, revision: str, line_ref: str
+    ws: Workspace, contract: Contract, revision: str, line_ref: str, *, is_study: bool = False
 ) -> list[str]:
     """Find changes against a trusted revision without resetting the index."""
+    from outerloop.orchestrator import study_out_of_scope
+
     scope_validator = (
-        steward_out_of_scope if line_ref.startswith("agents/steward") else out_of_scope
+        study_out_of_scope
+        if is_study
+        else steward_out_of_scope
+        if line_ref.startswith("agents/steward")
+        else out_of_scope
     )
     ensure_regular_git_dir(ws.root)
     paths = set(ws.git("diff", "--no-renames", "--name-only", "-z", revision).split("\0"))
@@ -2602,10 +2611,12 @@ def _out_of_scope_working_tree(
     )
 
 
-def _admit_working_tree(ws: Workspace, contract: Contract, base_branch: str, line_ref: str) -> None:
+def _admit_working_tree(
+    ws: Workspace, contract: Contract, base_branch: str, line_ref: str, *, is_study: bool = False
+) -> None:
     """Apply the orchestrator's scope admission before a capacity park."""
     common = _scope_revision(ws, f"refs/remotes/origin/{base_branch}", "HEAD")
-    violations = _out_of_scope_working_tree(ws, contract, common, line_ref)
+    violations = _out_of_scope_working_tree(ws, contract, common, line_ref, is_study=is_study)
     if violations:
         raise ValueError(
             f"snapshot skipped: scope admission refused: {', '.join(violations)}; "
@@ -3842,6 +3853,7 @@ def _resume_run(
         line_ref=_line_ref_for(bench, config.agent_id),
         date=_utc_date(now),
         snapshot_attempted=snapshot_attempted,
+        study_evaluator=study_evaluator,
     )
     saved = load_record(run_root, run_id)
     if saved.state != PARKED or saved.stage.get("candidate_ref") != candidate_ref:
@@ -4201,6 +4213,7 @@ def _finish_attempt(
     line_ref: str,
     date: str,
     snapshot_attempted: bool = False,
+    study_evaluator: Any = None,
 ) -> AttemptOutcome:
     """Finish an unsubmitted stop, or publish a credited sealed tree."""
     latest = load_record(run_root, run_id)
@@ -4230,6 +4243,7 @@ def _finish_attempt(
             line_ref=line_ref,
             date=date,
             snapshot_attempted=snapshot_attempted,
+            study_evaluator=study_evaluator,
         )
     report_path = run_dir / "report.md"
     report_path.write_text(result.report(config, redact_secrets=secrets))
@@ -4375,6 +4389,7 @@ def publish(
     line_ref: str,
     date: str,
     snapshot_attempted: bool = False,
+    study_evaluator: Any = None,
 ) -> AttemptOutcome:
     """Publish a credited sealed tree: open a PR or fast-forward its head."""
     latest = load_record(run_root, run_id)
@@ -4430,6 +4445,7 @@ def publish(
         return _publish_study(
             result=result,
             ws=ws,
+            workspace=workspace,
             run_root=run_root,
             run_dir=run_dir,
             run_id=run_id,
@@ -4445,6 +4461,7 @@ def publish(
             date=date,
             report_path=report_path,
             wrote_report=wrote_report,
+            study_evaluator=study_evaluator,
         )
     try:
         bench = contract.benchmark(config.benchmark)
@@ -5093,6 +5110,7 @@ def _publish_study(
     *,
     result: AttemptResult,
     ws: Workspace,
+    workspace: Path,
     run_root: Path,
     run_dir: Path,
     run_id: str,
@@ -5108,15 +5126,84 @@ def _publish_study(
     date: str,
     report_path: Path,
     wrote_report: bool,
+    study_evaluator: Any = None,
 ) -> AttemptOutcome:
     """Publish a report-gated study commit: open or update a manual-merge PR.
 
     HARD INVARIANT: never arms GitHub auto-merge and always leaves
     `auto_blessed_head=""`, even when `contract.merge == "auto"`.
     """
-    from outerloop.study import study_pr_body
+    from outerloop.orchestrator import study_out_of_scope
+    from outerloop.study import (
+        missing_required_files,
+        resolve_required_files,
+        run_study_gate,
+        study_pr_body,
+    )
 
     study_slug = str(record.stage.get("study_slug") or "study")
+
+    def refuse(
+        text: str, head: str = "", *, moved: bool = False, quoted_text: str = ""
+    ) -> AttemptOutcome:
+        safe_text = redact(text, secrets)
+        safe_quoted = redact(quoted_text, secrets)
+        record_event(
+            run_dir,
+            "syscall.decision",
+            {"verb": "submit", "outcome": "refused", "reason": safe_text},
+        )
+        append(
+            run_dir,
+            Message(
+                0,
+                "base-moved" if moved else "note",
+                "git" if moved else "kernel",
+                thread_for(record),
+                now,
+                f"publish-refused:{result.candidate_sha}:{head}:{safe_text}",
+                {
+                    "text": safe_text,
+                    "quoted_text": safe_quoted,
+                    "pr_head": head,
+                    "sealed_sha": result.candidate_sha,
+                },
+                origin="" if moved else record.run_id,
+            ),
+        )
+        final = dc_replace(record, auto_blessed_head="")
+        if record.pr_url:
+            final = dc_replace(_clear_stage(final, run_root), state=PARKED)
+        elif result.session is not None and result.session.session_id and result.candidate_sha:
+            ref = f"refs/dispatch/publish-{run_id}-{result.candidate_sha}"
+            ws.git("update-ref", ref, result.candidate_sha)
+            _park_run(
+                run_root,
+                final,
+                RunParked(
+                    phase="author-sleep",
+                    afterany="",
+                    base_sha=base_sha,
+                    seed=result.run_seed,
+                    suite_seed=result.suite_seed,
+                    candidate_sha=result.candidate_sha,
+                    session=result.session,
+                    syscall=SyscallRequest(launches=()),
+                    launches_used=int(str(record.stage.get("launches_used", 0))),
+                    sleeps_used=int(str(record.stage.get("sleeps_used", 0))),
+                    gpu_hours_used=float(str(record.stage.get("gpu_hours_used", 0))),
+                ),
+                ref,
+                None,
+                now,
+                secrets,
+                base_branch=base_branch,
+            )
+            return AttemptOutcome(run_id=run_id, outcome="publish-refused")
+        save_record(run_root, final, now)
+        return AttemptOutcome(run_id=run_id, outcome="publish-refused", pr_url=record.pr_url)
+
+    verify_note = result.note or "Report artifacts verified."
     try:
         ws.fetch_origin()
         current = load_contract(contract_at(ws, f"origin/{base_branch}"), config.target)
@@ -5131,40 +5218,81 @@ def _publish_study(
                 snapshot_attempted=True,
                 forge=github,
             )
-    except Exception as exc:
-        return _end_refused_wake(
-            run_root, record, exc, now, secrets, ws.auth, snapshot_attempted=True, forge=github
-        )
-
-    def refuse(
-        text: str, head: str = "", *, moved: bool = False, quoted_text: str = ""
-    ) -> AttemptOutcome:
-        record_event(
-            run_dir,
-            "syscall.decision",
-            {"verb": "submit", "outcome": "refused", "reason": redact(text, secrets)},
-        )
-        append(
-            run_dir,
-            Message(
-                0,
-                "base-moved" if moved else "note",
-                "git" if moved else "kernel",
-                thread_for(record),
+        if not result.candidate_sha:
+            raise EvalError("study result missing sealed candidate sha")
+        if current.environment != contract.environment:
+            return _end_refused_wake(
+                run_root,
+                record,
+                EvalError("the base contract's environment changed"),
                 now,
-                f"publish-refused:{result.candidate_sha}:{head}:{text}",
-                {
-                    "text": text,
-                    "quoted_text": quoted_text,
-                    "pr_head": head,
-                    "sealed_sha": result.candidate_sha,
-                },
-                origin="" if moved else record.run_id,
-            ),
+                secrets,
+                ws.auth,
+                snapshot_attempted=True,
+                forge=github,
+            )
+        live_paths = submission_paths(
+            ws, f"refs/remotes/origin/{base_branch}", result.candidate_sha
         )
-        final = dc_replace(_clear_stage(record, run_root), state=PARKED, auto_blessed_head="")
-        save_record(run_root, final, now)
-        return AttemptOutcome(run_id=run_id, outcome="publish-refused", pr_url=record.pr_url)
+        if not live_paths:
+            return refuse(
+                "Publish refused: no files differ from the base branch; "
+                "write your study changes and retry."
+            )
+        violations = study_out_of_scope(live_paths, current)
+        if violations:
+            return refuse(
+                "Publish refused: the current base contract's study scope forbids "
+                f"{', '.join(violations[:10])}; fix those paths and retry."
+            )
+        missing = missing_required_files(
+            workspace,
+            live_paths,
+            resolve_required_files(current, study_slug),
+            ws=ws,
+            candidate_sha=result.candidate_sha,
+        )
+        if missing:
+            return refuse(
+                "Publish refused: the current base contract requires missing report file(s): "
+                f"{', '.join(missing)}; write them and retry."
+            )
+        pinned_verify = contract.study.report.verify_command if contract.study else None
+        current_verify = current.study.report.verify_command
+        if current_verify and current_verify != pinned_verify:
+            ok, reason = run_study_gate(
+                ws,
+                workspace,
+                current,
+                study_slug,
+                result.candidate_sha,
+                live_paths,
+                study_evaluator,
+            )
+            if not ok:
+                return refuse(
+                    f"Publish refused: base contract verification failed ({reason}); "
+                    "fix the report and retry."
+                )
+            verify_note = reason
+    except Terminated:
+        raise
+    except Exception as exc:
+        if isinstance(exc, GitError) and _is_git_tamper(exc):
+            return _end_refused_wake(
+                run_root,
+                record,
+                exc,
+                now,
+                secrets,
+                ws.auth,
+                snapshot_attempted=True,
+                forge=github,
+            )
+        return refuse(
+            "Publish refused: cannot confirm the base contract.",
+            quoted_text=str(exc),
+        )
 
     if record.pr_url:
         number = int(record.pr_url.rstrip("/").split("/")[-1])
@@ -5213,6 +5341,8 @@ def _publish_study(
                     moved,
                     moved=True,
                 )
+        except Terminated:
+            raise
         except Exception as exc:
             if isinstance(exc, GitError) and _is_git_tamper(exc):
                 return _end_refused_wake(
@@ -5227,7 +5357,7 @@ def _publish_study(
                 )
             return refuse(
                 "Publish refused: could not update the pull request.",
-                quoted_text=redact(str(exc), secrets),
+                quoted_text=str(exc),
             )
         _best_effort(
             "study update addendum",
@@ -5235,6 +5365,7 @@ def _publish_study(
                 record.target,
                 number,
                 f"---\n**Edit ({date}, study update):** pushed `{pushed_sha[:12]}`.\n\n"
+                f"{verify_note}\n\n"
                 f"{redact(result.submit_report or 'study updated', secrets)[:20_000]}",
             ),
             secrets,
@@ -5285,7 +5416,7 @@ def _publish_study(
                 study_slug=study_slug,
                 agent_id=config.agent_id,
                 issue_number=issue_number,
-                verify_note=result.note or "Report artifacts verified.",
+                verify_note=verify_note,
                 report_text=result.submit_report
                 or (result.session.final_text if result.session else ""),
                 experiments=experiments_rows(run_dir),
@@ -5944,7 +6075,7 @@ def live_attempt(
             )
         except EndpointUnavailable as exc:
             # Reuse a jobless capacity park; its first wake starts the author.
-            _admit_working_tree(ws, contract, base_branch, line_ref)
+            _admit_working_tree(ws, contract, base_branch, line_ref, is_study=is_study)
             sha = snapshot()
             kept_ref = snapshots[-1].ref
             p = RunParked(
@@ -6108,6 +6239,7 @@ def live_attempt(
         issue_number=issue_number,
         line_ref=line_ref,
         date=created[:10],
+        study_evaluator=study_eval_obj,
     )
 
 
@@ -6191,62 +6323,48 @@ def arm_sigterm_containment() -> None:
     signal.signal(signal.SIGTERM, _on_sigterm)
 
 
-def main() -> int:
-    import argparse
-    import os
-    from datetime import UTC, datetime
+def _agent_id_arg(value: str) -> str:
+    # the id shapes refs (feat/auto/<id>/<run>, agents/<id>): slug only —
+    # same rule the line checkout enforces
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", value):
+        raise argparse.ArgumentTypeError(
+            f"agent id {value!r} cannot shape a git ref (want [A-Za-z0-9][A-Za-z0-9_-]*)"
+        )
+    return value
 
-    from outerloop.runstate import load_record
 
-    arm_sigterm_containment()
+def _run_id_arg(value: str) -> str:
+    # the id names the run directory under runs/: one path segment, so a
+    # value cannot reach outside the run root before the record is read
+    # ("" is the default: a fresh climb, not a resume)
+    if value and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.@-]{0,127}", value):
+        raise argparse.ArgumentTypeError(
+            f"run id {value!r} is not a run directory name (want [A-Za-z0-9][A-Za-z0-9_.@-]*)"
+        )
+    return value
 
-    parser = argparse.ArgumentParser(description="One live attempt on one benchmark.")
-    # --target/--benchmark drive a fresh climb; they are read from the record
-    # on a --resume wake instead, so they are optional (validated below).
+
+def _add_common_run_args(
+    parser: argparse.ArgumentParser,
+    *,
+    default_agent_id: str = "agent-01",
+    default_max_turns: int = 60,
+    default_session_minutes: int = 60,
+) -> None:
+    """Register CLI flags shared by `outerloop.attempt` and `outerloop.study`."""
     parser.add_argument("--target", default="")
-    parser.add_argument("--benchmark", default="")
-
-    # WIDTH: the tick assigns each concurrent slot its own agent identity;
-    # branches, ledger rows, and reports key on it. Resumed runs inherit
-    # the identity from their record instead.
-    def _agent_id(value: str) -> str:
-        # the id shapes refs (feat/auto/<id>/<run>, agents/<id>): slug only —
-        # same rule the line checkout enforces
-        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", value):
-            raise argparse.ArgumentTypeError(
-                f"agent id {value!r} cannot shape a git ref (want [A-Za-z0-9][A-Za-z0-9_-]*)"
-            )
-        return value
-
-    def _run_id(value: str) -> str:
-        # the id names the run directory under runs/: one path segment, so a
-        # value cannot reach outside the run root before the record is read
-        # ("" is the default: a fresh climb, not a resume)
-        if value and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.@-]{0,127}", value):
-            raise argparse.ArgumentTypeError(
-                f"run id {value!r} is not a run directory name (want [A-Za-z0-9][A-Za-z0-9_.@-]*)"
-            )
-        return value
-
-    parser.add_argument("--agent-id", default="agent-01", type=_agent_id)
+    parser.add_argument("--agent-id", default=default_agent_id, type=_agent_id_arg)
     parser.add_argument("--run-root", required=True, type=Path)
     parser.add_argument(
         "--resume",
         default="",
-        type=_run_id,
+        type=_run_id_arg,
         metavar="RUN_ID",
-        help="wake a parked dispatched run instead of starting a fresh climb",
+        help="wake a parked dispatched run instead of starting a fresh run",
     )
-    # empty: a fresh climb targets the repository's default branch; a wake
-    # reads the branch its original climb recorded
+    # empty: a fresh run targets the repository's default branch; a wake
+    # reads the branch its original run recorded
     parser.add_argument("--base-branch", default="")
-    parser.add_argument("--panel-skip", default="")
-    # All three default from the chain env the tick sets on the climb job, so
-    # a contained run with OUTERLOOP_{IMAGE,ACCOUNT,PARTITION} set selects
-    # dispatched measurement without extra flags. Only the image is required
-    # for dispatch (it also contains the session + inline eval); without it,
-    # measurement stays inline regardless of the benchmark's eval hint. Empty
-    # account/partition use Slurm's defaults.
     parser.add_argument(
         "--image",
         default=os.environ.get("OUTERLOOP_IMAGE", ""),
@@ -6255,8 +6373,6 @@ def main() -> int:
     )
     parser.add_argument("--account", default=os.environ.get("OUTERLOOP_ACCOUNT", ""))
     parser.add_argument("--partition", default=os.environ.get("OUTERLOOP_PARTITION", ""))
-    # the GPU lane for benchmarks with `gpus > 0` (evals + author launches);
-    # empty = this deployment cannot place GPU jobs
     parser.add_argument("--gpu-partition", default=os.environ.get("OUTERLOOP_GPU_PARTITION", ""))
     parser.add_argument("--gpu-account", default=os.environ.get("OUTERLOOP_GPU_ACCOUNT", ""))
     parser.add_argument(
@@ -6285,6 +6401,8 @@ def main() -> int:
     )
     parser.add_argument(
         "--author-backend",
+        "--backend",
+        dest="author_backend",
         choices=("claude", "codex", "hermes"),
         default=os.environ.get("OUTERLOOP_AUTHOR_BACKEND") or "claude",
         help="agent backend for the author/editor role (config-driven: default "
@@ -6300,23 +6418,8 @@ def main() -> int:
         help="codex `-c KEY=VALUE` config for the codex author (repeatable), "
         "e.g. --codex-config use_legacy_landlock=true for a host that needs it.",
     )
-    parser.add_argument("--max-turns", type=int, default=60)
-    parser.add_argument("--session-minutes", type=int, default=60)
-    parser.add_argument(
-        "--panel",
-        default="",
-        help=(
-            "pre-PR verification lenses, comma-separated kind[:backend[:model]] "
-            "entries (e.g. 'verify,review' or 'verify:claude:MODEL'); only the "
-            "claude backend is contained on this host so far; empty disables "
-            "the panel"
-        ),
-    )
-    parser.add_argument(
-        "--panel-key-file",
-        default=PANEL_KEY_DEFAULT,
-        help="key file for panel judge sessions (the verifier's own key, never the author's)",
-    )
+    parser.add_argument("--max-turns", type=int, default=default_max_turns)
+    parser.add_argument("--session-minutes", type=int, default=default_session_minutes)
     parser.add_argument(
         "--job-minutes",
         type=int,
@@ -6343,13 +6446,15 @@ def main() -> int:
         default=10.0,
         help="refuse to start when the run root has less free space",
     )
-    parser.add_argument(
-        "--hypothesis-b64", default="", help="base64 task hypothesis (issue text, fenced)"
-    )
     parser.add_argument("--author-bound", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--author-overridden", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--author-limits", type=json.loads, default=None, help=argparse.SUPPRESS)
-    args = parser.parse_args()
+
+
+def _apply_author_override_and_limits(
+    args: argparse.Namespace, parser: argparse.ArgumentParser
+) -> None:
+    """Load per-target GPU lanes, apply author overrides/limits, and fill fleet model."""
     from outerloop.author_overrides import select_override
     from outerloop.gpu_lanes import gpu_lanes_from_env
 
@@ -6379,7 +6484,6 @@ def main() -> int:
             args.session_minutes = passed.session_minutes
     except ValueError as exc:
         parser.error(str(exc))
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
     if not args.model and not args.resume:
         # resolved after parsing, never at parser build: a deployment without
         # OUTERLOOP_CLAUDE_MODEL fails here with the fix named, not with a traceback
@@ -6387,254 +6491,16 @@ def main() -> int:
             args.model = fleet_author_model(args.author_backend)
         except (ClaudeModelUnset, ValueError) as exc:
             parser.error(str(exc))
-    if args.resume:
-        _attach_run_log(run_dir_of(args.run_root, args.resume))
-    if not args.image and not args.uncontained:
-        parser.error("--image is required (or pass --uncontained explicitly, dev only)")
-    # NOTE: the codex author is validated on the EFFECTIVE author per path — the
-    # fresh climb on args (below), a wake on the parked run's persisted pair — not
-    # here, where args.author_backend is the FLEET default and would misjudge a
-    # resume after a fleet flip.
-    # each --codex-config KEY=VALUE becomes a `-c KEY=VALUE` pair for codex
-    codex_extra = tuple(a for c in args.codex_config for a in ("-c", c))
 
-    forge = forge_from_env(args.pat_file, args.github_app_file)
-    bot_auth = forge.credential()
 
-    # --resume WAKES a parked dispatched run: rebuild the dispatched measurer
-    # and re-enter the decision. The wake job the WakeDispatcher submits runs
-    # exactly this.
-    if args.resume:
-        # a wake that is not the lease holder is a straggler (a replacement was
-        # dispatched after it was cancelled, or it was armed and then lost):
-        # it must not touch the run beside the holder
-        other = _lease_held_by_another_job(args.run_root, args.resume)
-        if other:
-            print(f"run {args.resume}: wake job {other} holds the lease; this one exits")
-            return 0
-        from outerloop.tick import dispatch_wake_armed
-
-        if not dispatch_wake_armed(args.run_root):
-            # the operator turned dispatched wakes off after this wake was armed:
-            # leave the run parked; the sweep delivers it once wakes are back on
-            print(f"run {args.resume}: dispatched wakes are OFF; leaving it parked")
-            _release_own_lease(args.run_root, args.resume)
-            return 0
-
-        # Reproduce the PARKED run's author, not the current fleet default: the
-        # (backend, model) PAIR is persisted on the record — a fleet flip must not
-        # wake a codex run as claude (or with the new fleet's model). A legacy or
-        # unreadable record is treated as claude (resume_author). The key then
-        # resolves for THAT backend (keys coexist).
-        try:
-            _wake_record: object | None = load_record(args.run_root, args.resume)
-        except Exception:
-            # a wake must never crash on an unreadable/odd record — fall back to
-            # the claude author (resume_author), same fail-safe as the sweep
-            _wake_record = None
-        if end_requested(Path(args.run_root), args.resume):
-            # an operator ending is pending: no new leg; the tick ends the run
-            # once this wake's lease is free
-            _release_own_lease(args.run_root, args.resume)
-            return 0
-
-        from outerloop.rebind import apply as apply_rebind
-        from outerloop.rebind import failed_application, request_status
-
-        if isinstance(_wake_record, RunRecord):
-            pending = request_status(args.run_root, args.resume)
-            rebinding = pending is not None and pending.get("status", "pending") == "pending"
-            apply_failed = False
-            try:
-                _wake_record = apply_rebind(args.run_root, _wake_record, args.image)
-            except Exception as exc:
-                log.exception("run %s: rebind application failed", args.resume)
-                apply_failed = True
-                if pending:
-                    try:
-                        failed_application(args.run_root, args.resume, pending["id"], exc)
-                    except Exception:
-                        log.exception("run %s: could not record rebind failure", args.resume)
-            if apply_failed or (rebinding and request_status(args.run_root, args.resume)):
-                # Failed rebind deliveries, including the third failure, are refunded.
-                try:
-                    _wake_record = load_record(args.run_root, args.resume)
-                    save_record(
-                        Path(args.run_root),
-                        dc_replace(
-                            _wake_record, wake_attempts=max(0, _wake_record.wake_attempts - 1)
-                        ),
-                        time.time(),
-                    )
-                finally:
-                    _release_own_lease(args.run_root, args.resume)
-                return 0
-            if rebinding and pending and _wake_record.author_rebind_id == pending["id"]:
-                args.key_file = _wake_record.author_key_file
-        wake_limits = bound_limits(getattr(_wake_record, "author_limits", None))
-        if wake_limits is not None:
-            if args.job_minutes:
-                wake_limits = capped_limits(wake_limits, args.job_minutes)
-            args.max_turns = wake_limits.session_max_turns
-            args.session_minutes = wake_limits.session_minutes
-        try:
-            explicit_model = args.model  # what the operator typed, before any env fill-in
-            if not getattr(_wake_record, "author_model", "") and not args.model:
-                native_model = os.environ.get("OUTERLOOP_AUTHOR_MODEL", "")
-                args.model = "" if split_endpoint(native_model)[1] else native_model
-            wake_backend, wake_model, wake_key_file = resume_author(
-                _wake_record, args.model, args.author_backend, explicit_model
-            )
-        except ClaudeModelUnset as exc:
-            # a claude record without a model under a codex fleet needs the
-            # deployment's Claude model; release the lease this wake holds first
-            _release_own_lease(args.run_root, args.resume)
-            parser.error(f"parked run {args.resume}: {exc}")
-        # an explicit --key-file still overrides (a manual re-run pinning a key)
-        if args.key_file:
-            wake_key_file = os.path.expanduser(args.key_file)
-        _err = author_config_error(wake_backend, wake_model, args.image)
-        if _err:
-            # this wake job HOLDS the run's lease (transferred on dispatch); release
-            # it before exiting so a misconfig doesn't strand the run until the TTL
-            # reap (the resume_run finally below only runs once we reach it)
-            _release_own_lease(args.run_root, args.resume)
-            parser.error(f"parked run {args.resume}: {_err}")
-        try:
-            deferred = isinstance(_wake_record, RunRecord) and defer_endpoint_wake(
-                args.run_root, _wake_record
-            )
-        except ValueError as exc:
-            _release_own_lease(args.run_root, args.resume)
-            parser.error(f"parked run {args.resume}: {exc}")
-        if deferred:
-            _release_own_lease(args.run_root, args.resume)
-            return 0
-        args.author_overridden = bool(getattr(_wake_record, "author_overridden", False))
-        args.key_file = wake_key_file
-        # the wake runs the SAME verification panel as a fresh climb, so a
-        # dispatched improvement is not published unverified.
-        from outerloop.study import is_study_record
-
-        _wake_is_study = isinstance(_wake_record, RunRecord) and is_study_record(_wake_record)
-        try:
-            wake_lenses, wake_panel_secrets = (
-                ((), ())
-                if (args.panel_skip or _wake_is_study)
-                else _panel_lenses_from_args(
-                    args, author_backend=wake_backend, author_model=wake_model
-                )
-            )
-        except ValueError as exc:
-            # this wake holds the run's lease; a panel misconfiguration must not
-            # strand it until the TTL reap
-            _release_own_lease(args.run_root, args.resume)
-            parser.error(str(exc))
-        wake_api_key = ""
-        wake_harness = None
-        wake_spec = None
-        # The editor harness is built when the wake may RESUME the session: a
-        # panel is configured (a blocking finding wakes the author to revise),
-        # or the park is an AUTHOR-SLEEP (that wake always resumes the session
-        # with its launches' results). A panel-less candidate wake stays a pure
-        # read-decide-publish job and must not require the author key.
-        _wake_stage = getattr(_wake_record, "stage", None) or {}
-        if (
-            wake_lenses
-            or _wake_stage.get("phase") == "author-sleep"
-            or _wake_stage.get("submitted")
-            or getattr(_wake_record, "pr_url", "")
-        ):
-            wake_api_key = effective_author_credential(
-                wake_backend, wake_model, wake_key_file
-            ).key()
-            if wake_api_key and wake_api_key in wake_panel_secrets:
-                args.panel_skip = "a panel judge key is this run's author key (role separation)"
-                wake_lenses = ()
-            from outerloop.roles import steward_spec, study_spec
-
-            role_spec = (
-                steward_spec
-                if str(getattr(_wake_record, "agent_id", "")).startswith("steward")
-                else study_spec
-                if _wake_is_study
-                else author_spec
-            )
-            wake_spec = role_spec(max_turns=args.max_turns, walltime_s=args.session_minutes * 60)
-            wake_harness = build_harness(
-                wake_api_key,
-                wake_spec,
-                backend=wake_backend,
-                binary=args.claude_bin if wake_backend == "claude" else args.codex_bin,
-                model=wake_model,
-                container_image=args.image,
-                codex_extra_args=codex_extra,
-                hermes_provider=os.environ.get("REVIEW_HERMES_PROVIDER", ""),
-                hermes_repo=Path(os.environ["REVIEW_HERMES_REPO"])
-                if wake_backend == "hermes"
-                else None,
-                effort=author_effort() if role_spec is author_spec else "",
-            )
-        wake_secrets = tuple(k for k in (*forge.secrets(), *wake_panel_secrets, wake_api_key) if k)
-        if end_requested(Path(args.run_root), args.resume):
-            # requested during setup: still no new leg
-            _release_own_lease(args.run_root, args.resume)
-            return 0
-        try:
-            resumed = resume_run(
-                args.run_root,
-                args.resume,
-                dispatch=_dispatch_settings(args),
-                github=forge,
-                bot_auth=bot_auth,
-                now=time.time(),
-                secrets=wake_secrets,
-                base_branch=args.base_branch or "main",
-                panel_lenses=wake_lenses,
-                panel_skip=args.panel_skip,
-                harness=wake_harness,
-                spec=wake_spec,
-            )
-        except GitError as exc:
-            # A tamper-class GitError that escaped the wake body (a TOCTOU
-            # object removal past the entry guard, or a git op that reached a
-            # damaged object) ends the run cleanly as a refused wake — "a
-            # refused wake ends the run" — instead of crashing the job into a
-            # re-park that only wakes into the same failure. A non-tamper
-            # GitError (push conflict, fetch outage) propagates unchanged.
-            if not _is_git_tamper(exc):
-                raise
-            resumed = _end_refused_wake(
-                args.run_root,
-                load_record(args.run_root, args.resume),
-                exc,
-                time.time(),
-                wake_secrets,
-                bot_auth,
-                forge=forge,
-            )
-        finally:
-            # This wake job HOLDS the run's lease (the sweep transferred it on
-            # dispatch); release it on every exit so a re-parked run is
-            # immediately eligible for the next sweep instead of waiting out the
-            # TTL reap. Idempotent (no-op if no lease file).
-            _release_own_lease(args.run_root, args.resume)
-        label = (
-            " self-reported"
-            if getattr(_wake_record, "verification", "gate") == "self_report"
-            else ""
-        )
-        print(
-            f"outcome={resumed.outcome}{label} pr={resumed.pr_url or '-'} "
-            f"report={resumed.report_path}"
-        )
-        return 0
-
-    if not (args.target and args.benchmark):
-        parser.error("--target and --benchmark are required for a fresh climb")
-
-    # Validate the selected author before spending; an override's endpoint
-    # selector is independent of the fleet endpoint.
+def _resolve_fresh_author(
+    args: argparse.Namespace,
+    parser: argparse.ArgumentParser,
+    *,
+    spec_fn: Callable[..., RoleSpec],
+    extra_secrets: tuple[str, ...] = (),
+) -> tuple[RoleSpec, Harness, str, tuple[str, ...]]:
+    """Validate and construct a fresh author session's spec, harness, and redaction set."""
     try:
         if not args.author_overridden and not args.author_bound:
             args.model = author_model_setting(args.author_backend, args.model)
@@ -6643,21 +6509,32 @@ def main() -> int:
     _err = author_config_error(args.author_backend, args.model, args.image)
     if _err:
         parser.error(_err)
-    # The author key defaults per backend so the
-    # tick never threads it — see resolve_author_key_file (result is ~-expanded).
     author_credential = effective_author_credential(args.author_backend, args.model, args.key_file)
     args.key_file = str(author_credential.key_file)
-    # same 0600 discipline as the PAT: this key spends real money. A missing
-    # file is tolerated only when Vertex (ADC) covers the claude backend.
     api_key = author_credential.key()
-    stamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%S")
-    # the agent id keeps concurrent same-benchmark slots (the width dial's
-    # portfolio case) from minting one run directory in the same second
-    run_id = f"{args.benchmark}-{stamp}-{args.agent_id}"
+    spec = spec_fn(max_turns=args.max_turns, walltime_s=args.session_minutes * 60)
+    codex_extra = tuple(a for c in args.codex_config for a in ("-c", c))
+    harness = build_harness(
+        api_key,
+        spec,
+        backend=args.author_backend,
+        binary=args.claude_bin if args.author_backend == "claude" else args.codex_bin,
+        model=args.model,
+        container_image=args.image,
+        codex_extra_args=codex_extra,
+        hermes_provider=os.environ.get("REVIEW_HERMES_PROVIDER", ""),
+        hermes_repo=Path(os.environ["REVIEW_HERMES_REPO"])
+        if args.author_backend == "hermes"
+        else None,
+        effort=author_effort(),
+    )
+    harness_key = str(getattr(harness, "api_key", "") or "")
+    secrets = tuple(dict.fromkeys(k for k in (api_key, harness_key, *extra_secrets) if k))
+    return spec, harness, api_key, secrets
 
-    # Disk preflight BEFORE any run state exists: a session started on a
-    # full filesystem dies mid-flight in ways that lose its own evidence
-    # (quota errors are invisible until a write fails on some clusters).
+
+def _disk_preflight(args: argparse.Namespace, forge: Forge) -> bool:
+    """Check free space on `args.run_root` before creating run state."""
     from outerloop.disk import check_mount
 
     health = check_mount(args.run_root, min_free_bytes=int(args.min_free_gb * 1024**3))
@@ -6675,6 +6552,304 @@ def main() -> int:
                     "(automated claim release is on the roadmap).",
                 ),
             )
+        return False
+    return True
+
+
+def _run_resume_from_args(
+    args: argparse.Namespace,
+    parser: argparse.ArgumentParser,
+    forge: Forge,
+    bot_auth: TokenProvider | None,
+) -> int:
+    """Execute a `--resume` wake directly from parsed CLI args (shared by attempt & study)."""
+    from outerloop.runstate import load_record
+
+    _attach_run_log(run_dir_of(args.run_root, args.resume))
+    codex_extra = tuple(a for c in args.codex_config for a in ("-c", c))
+    panel_skip = str(getattr(args, "panel_skip", "") or "")
+    # a wake that is not the lease holder is a straggler (a replacement was
+    # dispatched after it was cancelled, or it was armed and then lost):
+    # it must not touch the run beside the holder
+    other = _lease_held_by_another_job(args.run_root, args.resume)
+    if other:
+        print(f"run {args.resume}: wake job {other} holds the lease; this one exits")
+        return 0
+    from outerloop.tick import dispatch_wake_armed
+
+    if not dispatch_wake_armed(args.run_root):
+        # the operator turned dispatched wakes off after this wake was armed:
+        # leave the run parked; the sweep delivers it once wakes are back on
+        print(f"run {args.resume}: dispatched wakes are OFF; leaving it parked")
+        _release_own_lease(args.run_root, args.resume)
+        return 0
+
+    # Reproduce the PARKED run's author, not the current fleet default: the
+    # (backend, model) PAIR is persisted on the record — a fleet flip must not
+    # wake a codex run as claude (or with the new fleet's model). A legacy or
+    # unreadable record is treated as claude (resume_author). The key then
+    # resolves for THAT backend (keys coexist).
+    try:
+        _wake_record: object | None = load_record(args.run_root, args.resume)
+    except Exception:
+        # a wake must never crash on an unreadable/odd record — fall back to
+        # the claude author (resume_author), same fail-safe as the sweep
+        _wake_record = None
+    if end_requested(Path(args.run_root), args.resume):
+        # an operator ending is pending: no new leg; the tick ends the run
+        # once this wake's lease is free
+        _release_own_lease(args.run_root, args.resume)
+        return 0
+
+    from outerloop.rebind import apply as apply_rebind
+    from outerloop.rebind import failed_application, request_status
+
+    if isinstance(_wake_record, RunRecord):
+        pending = request_status(args.run_root, args.resume)
+        rebinding = pending is not None and pending.get("status", "pending") == "pending"
+        apply_failed = False
+        try:
+            _wake_record = apply_rebind(args.run_root, _wake_record, args.image)
+        except Exception as exc:
+            log.exception("run %s: rebind application failed", args.resume)
+            apply_failed = True
+            if pending:
+                try:
+                    failed_application(args.run_root, args.resume, pending["id"], exc)
+                except Exception:
+                    log.exception("run %s: could not record rebind failure", args.resume)
+        if apply_failed or (rebinding and request_status(args.run_root, args.resume)):
+            # Failed rebind deliveries, including the third failure, are refunded.
+            try:
+                _wake_record = load_record(args.run_root, args.resume)
+                save_record(
+                    Path(args.run_root),
+                    dc_replace(_wake_record, wake_attempts=max(0, _wake_record.wake_attempts - 1)),
+                    time.time(),
+                )
+            finally:
+                _release_own_lease(args.run_root, args.resume)
+            return 0
+        if rebinding and pending and _wake_record.author_rebind_id == pending["id"]:
+            args.key_file = _wake_record.author_key_file
+    wake_limits = bound_limits(getattr(_wake_record, "author_limits", None))
+    if wake_limits is not None:
+        if args.job_minutes:
+            wake_limits = capped_limits(wake_limits, args.job_minutes)
+        args.max_turns = wake_limits.session_max_turns
+        args.session_minutes = wake_limits.session_minutes
+    try:
+        explicit_model = args.model  # what the operator typed, before any env fill-in
+        if not getattr(_wake_record, "author_model", "") and not args.model:
+            native_model = os.environ.get("OUTERLOOP_AUTHOR_MODEL", "")
+            args.model = "" if split_endpoint(native_model)[1] else native_model
+        wake_backend, wake_model, wake_key_file = resume_author(
+            _wake_record, args.model, args.author_backend, explicit_model
+        )
+    except ClaudeModelUnset as exc:
+        # a claude record without a model under a codex fleet needs the
+        # deployment's Claude model; release the lease this wake holds first
+        _release_own_lease(args.run_root, args.resume)
+        parser.error(f"parked run {args.resume}: {exc}")
+    # an explicit --key-file still overrides (a manual re-run pinning a key)
+    if args.key_file:
+        wake_key_file = os.path.expanduser(args.key_file)
+    _err = author_config_error(wake_backend, wake_model, args.image)
+    if _err:
+        # this wake job HOLDS the run's lease (transferred on dispatch); release
+        # it before exiting so a misconfig doesn't strand the run until the TTL
+        # reap (the resume_run finally below only runs once we reach it)
+        _release_own_lease(args.run_root, args.resume)
+        parser.error(f"parked run {args.resume}: {_err}")
+    try:
+        deferred = isinstance(_wake_record, RunRecord) and defer_endpoint_wake(
+            args.run_root, _wake_record
+        )
+    except ValueError as exc:
+        _release_own_lease(args.run_root, args.resume)
+        parser.error(f"parked run {args.resume}: {exc}")
+    if deferred:
+        _release_own_lease(args.run_root, args.resume)
+        return 0
+    args.author_overridden = bool(getattr(_wake_record, "author_overridden", False))
+    args.key_file = wake_key_file
+    # the wake runs the SAME verification panel as a fresh climb, so a
+    # dispatched improvement is not published unverified.
+    from outerloop.study import is_study_record
+
+    _wake_is_study = isinstance(_wake_record, RunRecord) and is_study_record(_wake_record)
+    try:
+        wake_lenses, wake_panel_secrets = (
+            ((), ())
+            if (panel_skip or _wake_is_study or not hasattr(args, "panel"))
+            else _panel_lenses_from_args(args, author_backend=wake_backend, author_model=wake_model)
+        )
+    except ValueError as exc:
+        # this wake holds the run's lease; a panel misconfiguration must not
+        # strand it until the TTL reap
+        _release_own_lease(args.run_root, args.resume)
+        parser.error(str(exc))
+    wake_api_key = ""
+    wake_harness = None
+    wake_spec = None
+    # The editor harness is built when the wake may RESUME the session: a
+    # panel is configured (a blocking finding wakes the author to revise),
+    # or the park is an AUTHOR-SLEEP (that wake always resumes the session
+    # with its launches' results). A panel-less candidate wake stays a pure
+    # read-decide-publish job and must not require the author key.
+    _wake_stage = getattr(_wake_record, "stage", None) or {}
+    if (
+        wake_lenses
+        or _wake_stage.get("phase") == "author-sleep"
+        or _wake_stage.get("submitted")
+        or getattr(_wake_record, "pr_url", "")
+    ):
+        wake_api_key = effective_author_credential(wake_backend, wake_model, wake_key_file).key()
+        if wake_api_key and wake_api_key in wake_panel_secrets:
+            panel_skip = "a panel judge key is this run's author key (role separation)"
+            wake_lenses = ()
+        from outerloop.roles import steward_spec, study_spec
+
+        role_spec = (
+            steward_spec
+            if str(getattr(_wake_record, "agent_id", "")).startswith("steward")
+            else study_spec
+            if _wake_is_study
+            else author_spec
+        )
+        wake_spec = role_spec(max_turns=args.max_turns, walltime_s=args.session_minutes * 60)
+        wake_harness = build_harness(
+            wake_api_key,
+            wake_spec,
+            backend=wake_backend,
+            binary=args.claude_bin if wake_backend == "claude" else args.codex_bin,
+            model=wake_model,
+            container_image=args.image,
+            codex_extra_args=codex_extra,
+            hermes_provider=os.environ.get("REVIEW_HERMES_PROVIDER", ""),
+            hermes_repo=Path(os.environ["REVIEW_HERMES_REPO"])
+            if wake_backend == "hermes"
+            else None,
+            effort=author_effort() if role_spec in (author_spec, study_spec) else "",
+        )
+    wake_harness_key = str(getattr(wake_harness, "api_key", "") or "")
+    wake_secrets = tuple(
+        dict.fromkeys(
+            k for k in (*forge.secrets(), *wake_panel_secrets, wake_api_key, wake_harness_key) if k
+        )
+    )
+    if end_requested(Path(args.run_root), args.resume):
+        # requested during setup: still no new leg
+        _release_own_lease(args.run_root, args.resume)
+        return 0
+    try:
+        resumed = resume_run(
+            args.run_root,
+            args.resume,
+            dispatch=_dispatch_settings(args),
+            github=forge,
+            bot_auth=bot_auth,
+            now=time.time(),
+            secrets=wake_secrets,
+            base_branch=args.base_branch or "main",
+            panel_lenses=wake_lenses,
+            panel_skip=panel_skip,
+            harness=wake_harness,
+            spec=wake_spec,
+        )
+    except GitError as exc:
+        # A tamper-class GitError that escaped the wake body (a TOCTOU
+        # object removal past the entry guard, or a git op that reached a
+        # damaged object) ends the run cleanly as a refused wake — "a
+        # refused wake ends the run" — instead of crashing the job into a
+        # re-park that only wakes into the same failure. A non-tamper
+        # GitError (push conflict, fetch outage) propagates unchanged.
+        if not _is_git_tamper(exc):
+            raise
+        resumed = _end_refused_wake(
+            args.run_root,
+            load_record(args.run_root, args.resume),
+            exc,
+            time.time(),
+            wake_secrets,
+            bot_auth,
+            forge=forge,
+        )
+    finally:
+        # This wake job HOLDS the run's lease (the sweep transferred it on
+        # dispatch); release it on every exit so a re-parked run is
+        # immediately eligible for the next sweep instead of waiting out the
+        # TTL reap. Idempotent (no-op if no lease file).
+        _release_own_lease(args.run_root, args.resume)
+    label = (
+        " self-reported" if getattr(_wake_record, "verification", "gate") == "self_report" else ""
+    )
+    print(
+        f"outcome={resumed.outcome}{label} pr={resumed.pr_url or '-'} report={resumed.report_path}"
+    )
+    return 0
+
+
+def main() -> int:
+    from datetime import UTC, datetime
+
+    from outerloop.runstate import load_record
+
+    arm_sigterm_containment()
+
+    parser = argparse.ArgumentParser(description="One live attempt on one benchmark.")
+    # --target/--benchmark drive a fresh climb; they are read from the record
+    # on a --resume wake instead, so they are optional (validated below).
+    _add_common_run_args(
+        parser,
+        default_agent_id="agent-01",
+        default_max_turns=60,
+        default_session_minutes=60,
+    )
+    parser.add_argument("--benchmark", default="")
+    parser.add_argument("--panel-skip", default="")
+    parser.add_argument(
+        "--panel",
+        default="",
+        help=(
+            "pre-PR verification lenses, comma-separated kind[:backend[:model]] "
+            "entries (e.g. 'verify,review' or 'verify:claude:MODEL'); only the "
+            "claude backend is contained on this host so far; empty disables "
+            "the panel"
+        ),
+    )
+    parser.add_argument(
+        "--panel-key-file",
+        default=PANEL_KEY_DEFAULT,
+        help="key file for panel judge sessions (the verifier's own key, never the author's)",
+    )
+    parser.add_argument(
+        "--hypothesis-b64", default="", help="base64 task hypothesis (issue text, fenced)"
+    )
+    args = parser.parse_args()
+    _apply_author_override_and_limits(args, parser)
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
+    if not args.image and not args.uncontained:
+        parser.error("--image is required (or pass --uncontained explicitly, dev only)")
+
+    forge = forge_from_env(args.pat_file, args.github_app_file)
+    bot_auth = forge.credential()
+
+    if args.resume:
+        return _run_resume_from_args(args, parser, forge, bot_auth)
+
+    if not (args.target and args.benchmark):
+        parser.error("--target and --benchmark are required for a fresh climb")
+
+    spec, harness, _api_key, base_secrets = _resolve_fresh_author(
+        args, parser, spec_fn=author_spec, extra_secrets=forge.secrets()
+    )
+    stamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%S")
+    # the agent id keeps concurrent same-benchmark slots (the width dial's
+    # portfolio case) from minting one run directory in the same second
+    run_id = f"{args.benchmark}-{stamp}-{args.agent_id}"
+
+    if not _disk_preflight(args, forge):
         return 3
 
     # Armed LAST, immediately before the contained region — and DISARMED
@@ -6685,9 +6860,6 @@ def main() -> int:
     armed = arm_self_deadline(args.job_minutes, args.deadline_margin_s)
     if armed:
         log.info("self-deadline armed: Terminated in %ds", armed)
-
-    # the manifest first, the harness from it: budget has one source (the args)
-    spec = author_spec(max_turns=args.max_turns, walltime_s=args.session_minutes * 60)
 
     # Pre-PR panel lenses: judge sessions on the verifier's own key (separate
     # identity from the author). kind[:backend[:model]]; claude by default.
@@ -6714,20 +6886,7 @@ def main() -> int:
                 base_branch=args.base_branch,  # empty: live_attempt asks the forge
                 run_root=args.run_root,
                 run_id=run_id,
-                harness=build_harness(
-                    api_key,
-                    spec,
-                    backend=args.author_backend,
-                    binary=args.claude_bin if args.author_backend == "claude" else args.codex_bin,
-                    model=args.model,
-                    container_image=args.image,
-                    codex_extra_args=codex_extra,
-                    hermes_provider=os.environ.get("REVIEW_HERMES_PROVIDER", ""),
-                    hermes_repo=Path(os.environ["REVIEW_HERMES_REPO"])
-                    if args.author_backend == "hermes"
-                    else None,
-                    effort=author_effort(),
-                ),
+                harness=harness,
                 spec=spec,
                 panel_lenses=panel_lenses,
                 dispatch=dispatch,
@@ -6738,15 +6897,7 @@ def main() -> int:
                 created=datetime.now(UTC).isoformat(),
                 # the panel key joins the redaction set: judge error text can
                 # echo request material like any other model error
-                secrets=tuple(
-                    k
-                    for k in (
-                        api_key,
-                        *forge.secrets(),
-                        *panel_secrets,
-                    )
-                    if k
-                ),
+                secrets=tuple(dict.fromkeys(k for k in (*base_secrets, *panel_secrets) if k)),
                 issue_number=args.issue,
                 author_backend=args.author_backend,
                 author_model=args.model,

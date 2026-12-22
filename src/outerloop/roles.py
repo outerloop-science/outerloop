@@ -228,9 +228,8 @@ def study_spec(
     behind new flags (leaving baselines untouched and runnable), re-evaluates,
     and writes an honest report covering positive, mixed, or negative findings.
     No output_schema: the artifact is the workspace diff (reports plus any
-    gated model revisions), verified by scope checks, required report files,
-    optional orchestrator-side verification command, and optional panel review.
-    Study PRs are always manual-merge.
+    gated model revisions). The kernel checks scope, required report files and
+    the optional verification command. Study PRs are always manual-merge.
     """
     return RoleSpec(
         name="study",

@@ -574,8 +574,9 @@ Compute and concurrency caps for study runs.
   owner-declared per-study cap; strict unless `review_topup` is set)
 - `runs_per_week`: optional positive integer; defaults to and is clamped at
   `budgets.runs_per_week`
-- `review_topup`: optional review top-up block (`launches`, `sleeps`, `gpu_hours`),
-  default none (no extra budget added on PR review unless opted in)
+- `review_topup`: optional review top-up block (`launches`, `sleeps`, `gpu_hours`
+  finite and `<= 1000`), default none (no extra budget added on PR review unless
+  opted in)
 - `max_concurrent_gpus`: integer, at least 1, default unset
 - `max_active_studies`: integer, between 1 and 8, default `1` (counts active
   running or sleeping studies; open study PRs waiting on a human do not hold a slot)
@@ -601,12 +602,12 @@ required path and `index_file` must be covered by `study.scope.allowed`.
 ### `context_feeds`
 
 Optional list of repo-relative read-only files (e.g. `reports/README.md`)
-read from the base-ref git object (never the working tree, symlinks refused,
-size-capped) and injected into both `author` and `study` session briefs when
-`channels.shared_reports` is enabled. Because feeds are read-only base-ref
-blobs, trusted paths such as `.github/` or the roadmap are permitted, while
-`.outerloop/`, `.git/`, and line memory are rejected. Missing files are
-skipped cleanly.
+injected into both `author` and `study` session briefs when
+`channels.shared_reports` is enabled. Feeds come from the base branch, not the
+starting ref or working tree (symlinks refused, size-capped). Because feeds are
+read-only base-branch blobs, trusted paths such as `.github/` or the roadmap are
+permitted, while `.outerloop/`, `.git/`, and line memory are rejected. Missing
+files are skipped cleanly.
 
 - Type: list of repo-relative paths
 - Default: empty

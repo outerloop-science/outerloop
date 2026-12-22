@@ -313,8 +313,16 @@ outerloop study --target TARGET --run-root PATH [--study-slug SLUG]
 | `--target` | required unless `--resume` | target repository, `owner/repo` |
 | `--run-root` | required | state root for run records and workspaces |
 | `--resume` | empty | resume a parked study run after its launched jobs finish |
-| `--study-slug` | derived from issue or run id | slug substituted for `<study>` in required report paths |
+| `--study-slug` | Derived from the issue number, or `study` when no issue is given. | slug substituted for `<study>` in required report paths |
 | `--issue` | `0` | optional work-order issue number to claim and report back to |
 | `--base-branch` | repo default branch | base branch for the pull request |
 | `--base-ref` | empty | optional ref or PR head to start the study branch from |
 | `--image` / `--uncontained` | required | container image for session and verification, or explicit uncontained dev flag |
+
+`outerloop study` shares the standard backend, model, credential, dispatch,
+limit, and disk-preflight flags with `outerloop attempt` (`--author-backend` /
+`--backend`, `--model`, `--codex-config`, `--claude-bin`, `--codex-bin`,
+`--key-file`, `--pat-file`, `--github-app-file`, `--account`, `--partition`,
+`--gpu-partition`, `--gpu-account`, `--max-turns`, `--session-minutes`,
+`--job-minutes`, `--deadline-margin-s`, `--min-free-gb`, `--agent-id`,
+`--work-order`, `--work-order-b64`).

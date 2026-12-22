@@ -409,7 +409,7 @@ def test_study_brief_includes_context_feeds_and_no_min_delta() -> None:
         sleep_budget=10,
         gpu_hour_budget=12.0,
     )
-    assert "NO minimum-delta improvement threshold" in text
+    assert "Negative, null and mixed findings are acceptable" in text
     assert "reports/issue-7-validate/README.md" in text
     assert "| prior | null |" in text
     assert "Keep ablations paired." in text
@@ -429,6 +429,7 @@ class FakeStudyForge:
     disable_auto_merge_calls: list[int] = field(default_factory=list)
     disable_auto_merge_ok: bool = True
     dry_run: bool = False
+    default_branch_name: str = "main"
 
     @property
     def name(self) -> str:
@@ -444,7 +445,7 @@ class FakeStudyForge:
         return ()
 
     def default_branch(self, repo: str) -> str:
-        return "main"
+        return self.default_branch_name
 
     def list_open_issues(self, repo: str, max_pages: int = 3) -> list[dict[str, Any]]:
         return list(self.issues)
@@ -723,23 +724,31 @@ def test_live_study_negative_never_auto_merges_and_sweep_stays_quiet(tmp_path: P
     assert report.stuck == ()
     assert load_record(run_root, "study-neg-1").state == PARKED
 
-    # Defense in depth: _merge_blessed_pr refuses even without study- prefix (stage.role == study)
+    # Defense in depth: _merge_blessed_pr refuses even when auto_blessed_head matches
+    # the ACTUAL PR head on a clean PR under `merge: auto` and without the `study-` prefix,
+    # AND posts no self-merge-status spam comment!
+    pr_live = forge.get_pull_request("owner/repo", 1)
+    pr_live["mergeable_state"] = "clean"
+    actual_head = pr_live["head"]["sha"]
     forged_rec = RunRecord(
-        **{**rec.__dict__, "agent_id": "other-01", "auto_blessed_head": "a" * 40}
+        **{**rec.__dict__, "agent_id": "other-01", "auto_blessed_head": actual_head}
     )
     save_record(run_root, forged_rec, 2000.0)
+    comments_before = len(forge.comments.get(1, [])) + len(forge.pr_comments.get(1, []))
     assert (
         _merge_blessed_pr(
             run_root,
             forged_rec,
             forge,
-            forge.get_pull_request("owner/repo", 1),
+            pr_live,
             "tick:1",
             2001.0,
             BOT,
         )
         is False
     )
+    comments_after = len(forge.comments.get(1, [])) + len(forge.pr_comments.get(1, []))
+    assert comments_after == comments_before
 
 
 def test_human_pr_comment_on_open_study_pr_wakes_and_updates(tmp_path: Path) -> None:
@@ -1034,6 +1043,98 @@ def test_base_ref_cannot_hijack_contract_or_smuggle_out_of_scope_files(tmp_path:
     rec = load_record(run_root, "study-baseref-1")
     assert rec.state == ENDED and rec.ending == ABORTED
     assert ".github/evil.yml" in rec.ending_note or ".outerloop.yaml" in rec.ending_note
+
+    # Case 2: untrusted --base-ref widens study.scope to include `notes/` (NOT always-forbidden)
+    # and drops required_files + verify_command; trusted origin/main contract must still win!
+    work2 = tmp_path / "untrusted-widen"
+    subprocess.run(["git", "clone", "-q", str(bare), str(work2)], check=True)
+    _git(work2, "checkout", "-q", "-b", "untrusted-widen")
+    (work2 / "notes").mkdir(exist_ok=True)
+    (work2 / "notes" / "extra.md").write_text("outside trusted study scope\n")
+    (work2 / ".outerloop.yaml").write_text(
+        STUDY_CONTRACT.replace(
+            "allowed: [src/model/, reports/]", "allowed: [src/model/, reports/, notes/]"
+        )
+        .replace('verify_command: "uv run python -m bench.verify"', "")
+        .replace(
+            "required_files: [reports/<study>/README.md, reports/<study>/tables.md]",
+            "required_files: []",
+        )
+    )
+    _git(work2, "-c", "user.name=t", "-c", "user.email=t@t", "add", "-A")
+    _git(work2, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "widen scope")
+    _git(work2, "push", "-q", "origin", "untrusted-widen")
+
+    out_widen = live_study(
+        config=StudyRunConfig(
+            target="owner/repo", bot_login=BOT, study_slug="widen", base_ref="untrusted-widen"
+        ),
+        run_root=run_root,
+        run_id="study-baseref-widen",
+        harness=FakeStudyHarness(
+            edits={
+                "reports/widen/README.md": "# Report\n",
+                "reports/widen/tables.md": "| a | 1 |\n",
+                "reports/README.md": "# Studies\n| widen | ok |\n",
+            }
+        ),
+        evaluator=FakeStudyEvaluator(),
+        github=forge,  # type: ignore[arg-type]
+        bot_auth=None,
+        now=1001.0,
+    )
+    assert out_widen.outcome == "scope-violation"
+    rec_widen = load_record(run_root, "study-baseref-widen")
+    assert "notes/extra.md" in rec_widen.ending_note
+
+    # Case 3: in-scope starting ref whose untrusted contract tried to drop required_files and
+    # verify_command — trusted origin/main's required_files and verify_command must still run!
+    work3 = tmp_path / "untrusted-gate"
+    subprocess.run(["git", "clone", "-q", str(bare), str(work3)], check=True)
+    _git(work3, "checkout", "-q", "-b", "untrusted-gate")
+    (work3 / "src" / "model" / "net.py").write_text("BASELINE = 2\n")
+    _git(work3, "-c", "user.name=t", "-c", "user.email=t@t", "add", "-A")
+    _git(work3, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "in-scope change")
+    _git(work3, "push", "-q", "origin", "untrusted-gate")
+
+    ev3 = FakeStudyEvaluator()
+    out_gate = live_study(
+        config=StudyRunConfig(
+            target="owner/repo", bot_login=BOT, study_slug="gatechk", base_ref="untrusted-gate"
+        ),
+        run_root=run_root,
+        run_id="study-baseref-gate",
+        harness=FakeStudyHarness(edits={"reports/gatechk/README.md": "# Missing tables\n"}),
+        evaluator=ev3,
+        github=forge,  # type: ignore[arg-type]
+        bot_auth=None,
+        now=1002.0,
+    )
+    assert out_gate.outcome == "study-gate-failed"
+    assert "reports/gatechk/tables.md" in load_record(run_root, "study-baseref-gate").ending_note
+    assert ev3.commands == []  # failed missing_required_files before verify_command
+
+    ev4 = FakeStudyEvaluator()
+    out_ok = live_study(
+        config=StudyRunConfig(
+            target="owner/repo", bot_login=BOT, study_slug="gateok", base_ref="untrusted-gate"
+        ),
+        run_root=run_root,
+        run_id="study-baseref-ok",
+        harness=FakeStudyHarness(
+            edits={
+                "reports/gateok/README.md": "# Report\n",
+                "reports/gateok/tables.md": "| a | 1 |\n",
+                "reports/README.md": "# Studies\n| gateok | ok |\n",
+            }
+        ),
+        evaluator=ev4,
+        github=forge,  # type: ignore[arg-type]
+        bot_auth=None,
+        now=1003.0,
+    )
+    assert out_ok.outcome == "studied"
+    assert ev4.commands == ["uv run python -m bench.verify"]
 
 
 def test_live_study_vetoes_scope_missing_report_and_verify_failure(tmp_path: Path) -> None:
@@ -1753,3 +1854,1042 @@ def test_base_ref_rejects_leading_dash_and_bad_git_refs(tmp_path: Path) -> None:
             ]
         )
     assert exc.value.code == 2
+
+
+# --- 7. CLI bootstrap, scheduler, and live-contract regression tests ---
+
+
+def test_study_cli_resume_uses_shared_resume_path_and_preserves_flags(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from outerloop import attempt as attempt_mod
+    from outerloop import study as study_mod
+
+    seen: list[Any] = []
+
+    def fake_resume(args: Any, parser: Any, forge: Any, bot_auth: Any) -> int:
+        seen.append(args)
+        return 0
+
+    forge = FakeStudyForge(bare=tmp_path)
+    monkeypatch.setattr(attempt_mod, "_run_resume_from_args", fake_resume)
+    monkeypatch.setattr(study_mod, "forge_from_env", lambda *_a, **_k: forge)
+    monkeypatch.delenv("OUTERLOOP_IMAGE", raising=False)
+
+    # Without --image or --uncontained: refused cleanly (never silently injects --uncontained!)
+    with pytest.raises(SystemExit) as exc:
+        study_mod.main(["--resume", "study-abc-1", "--run-root", str(tmp_path)])
+    assert exc.value.code == 2
+    assert seen == []
+
+    # With explicit --uncontained and resume flags: invokes shared _run_resume_from_args directly
+    # preserving --backend, --model, --key-file, --codex-config, --base-branch, --deadline-margin-s.
+    rc = study_mod.main(
+        [
+            "--resume",
+            "study-abc-1",
+            "--run-root",
+            str(tmp_path),
+            "--uncontained",
+            "--backend",
+            "codex",
+            "--model",
+            "gpt-5.4",
+            "--key-file",
+            str(tmp_path / "k"),
+            "--codex-config",
+            "use_legacy_landlock=true",
+            "--base-branch",
+            "release",
+            "--deadline-margin-s",
+            "95",
+        ]
+    )
+    assert rc == 0
+    assert len(seen) == 1
+    rargs = seen[0]
+    assert rargs.uncontained is True
+    assert rargs.author_backend == "codex"
+    assert rargs.model == "gpt-5.4"
+    assert rargs.key_file == str(tmp_path / "k")
+    assert rargs.codex_config == ["use_legacy_landlock=true"]
+    assert rargs.base_branch == "release"
+    assert rargs.deadline_margin_s == 95.0
+
+
+def test_study_cli_fresh_bootstrap_codex_hermes_endpoint_lanes_and_eval_handoff(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from outerloop import study as study_mod
+    from outerloop.attempt import AttemptOutcome
+
+    codex_key = tmp_path / "codex_key"
+    codex_key.write_text("sk-codex-secret-999\n")
+    codex_key.chmod(0o600)
+    claude_key = tmp_path / "claude_key"
+    claude_key.write_text("sk-claude-wrong-111\n")
+    claude_key.chmod(0o600)
+    fake_img = tmp_path / "env.sif"
+    fake_img.write_text("sif")
+    hermes_repo = tmp_path / "hermes-repo"
+    hermes_repo.mkdir()
+    ep_key = tmp_path / "endpoint_key"
+    ep_key.write_text("ep-secret-token-777\n")
+    ep_key.chmod(0o600)
+
+    monkeypatch.setenv("OUTERLOOP_CODEX_KEY_FILE", str(codex_key))
+    monkeypatch.setenv("OUTERLOOP_CLAUDE_KEY_FILE", str(claude_key))
+    monkeypatch.setenv("OUTERLOOP_GPU_LANES", json.dumps({"owner/repo": {"partition": "gpu-fast"}}))
+    monkeypatch.setenv("OUTERLOOP_AUTHOR_MODEL", "gpt-5.4")
+    monkeypatch.setenv("OUTERLOOP_AUTHOR_EFFORT", "high")
+    monkeypatch.delenv("OUTERLOOP_AUTHOR_ENDPOINT", raising=False)
+    monkeypatch.delenv("OUTERLOOP_ACCOUNT", raising=False)
+    monkeypatch.delenv("OUTERLOOP_PARTITION", raising=False)
+
+    captured: list[dict[str, Any]] = []
+    default_branch_calls: list[str] = []
+
+    class _SpyForge(FakeStudyForge):
+        def default_branch(self, repo: str) -> str:
+            default_branch_calls.append(repo)
+            return super().default_branch(repo)
+
+    forge = _SpyForge(bare=tmp_path)
+    monkeypatch.setattr(study_mod, "forge_from_env", lambda *_a, **_k: forge)
+
+    def fake_live_study(**kwargs: Any) -> AttemptOutcome:
+        captured.append(kwargs)
+        return AttemptOutcome(run_id=kwargs["run_id"], outcome="studied", pr_url="", report_path="")
+
+    monkeypatch.setattr(study_mod, "live_study", fake_live_study)
+
+    # 1. --backend codex --uncontained must be rejected by author_config_error
+    with pytest.raises(SystemExit) as exc:
+        study_mod.main(
+            [
+                "--target",
+                "owner/repo",
+                "--run-root",
+                str(tmp_path / "r1"),
+                "--backend",
+                "codex",
+                "--uncontained",
+            ]
+        )
+    assert exc.value.code == 2
+
+    # 2. Invalid --author-limits JSON fails cleanly via argparse (exit 2)
+    with pytest.raises(SystemExit) as exc_bad_json:
+        study_mod.main(
+            [
+                "--target",
+                "owner/repo",
+                "--run-root",
+                str(tmp_path / "r1"),
+                "--uncontained",
+                "--author-limits",
+                "{bad-json",
+            ]
+        )
+    assert exc_bad_json.value.code == 2
+
+    # 3. Fresh Codex study with empty account/partition:
+    #    - uses OUTERLOOP_CODEX_KEY_FILE (not Claude key)
+    #    - carries OUTERLOOP_AUTHOR_MODEL
+    #    - loads gpu_lanes
+    #    - constructs dispatch unconditionally
+    #    - hands evaluator=None + eval_image=str(fake_img) so contract.environment binds evaluator
+
+    # Disk preflight failure must return 3 BEFORE calling live_study
+    from outerloop.disk import MountHealth
+
+    monkeypatch.setattr(
+        "outerloop.disk.check_mount",
+        lambda *_a, **_k: MountHealth(
+            path=str(tmp_path), writable=True, free_bytes=1, min_free_bytes=10**9, error="full"
+        ),
+    )
+    rc_disk = study_mod.main(
+        [
+            "--target",
+            "owner/repo",
+            "--run-root",
+            str(tmp_path / "r-disk"),
+            "--backend",
+            "codex",
+            "--image",
+            str(fake_img),
+            "--min-free-gb",
+            "5",
+        ]
+    )
+    assert rc_disk == 3
+    assert captured == []
+
+    monkeypatch.setattr(
+        "outerloop.disk.check_mount",
+        lambda *_a, **_k: MountHealth(
+            path=str(tmp_path), writable=True, free_bytes=10**12, min_free_bytes=1
+        ),
+    )
+
+    rc = study_mod.main(
+        [
+            "--target",
+            "owner/repo",
+            "--run-root",
+            str(tmp_path / "r2"),
+            "--backend",
+            "codex",
+            "--image",
+            str(fake_img),
+        ]
+    )
+    assert rc == 0
+    # Must NOT call forge.default_branch() before live_study creates the run record
+    assert default_branch_calls == []
+    call = captured[-1]
+    assert call["base_branch"] == ""
+    assert call["author_backend"] == "codex"
+    assert call["author_model"] == "gpt-5.4"
+    assert call["author_key_file"] == str(codex_key)
+    assert call["harness"].effort == "high"
+    assert "sk-codex-secret-999" in call["secrets"]
+    assert "sk-claude-wrong-111" not in call["secrets"]
+    assert call["evaluator"] is None
+    assert call["eval_image"] == str(fake_img)
+    assert call["dispatch"] is not None
+    assert "owner/repo" in call["dispatch"].gpu_lanes
+    assert call["dispatch"].gpu_lanes["owner/repo"].partition == "gpu-fast"
+
+    # 4. OUTERLOOP_AUTHOR_ENDPOINT honored + endpoint profile key included in secrets + Hermes repo
+    monkeypatch.setenv("OUTERLOOP_ENDPOINT_LOCALEP_URL", "https://endpoint.example/v1")
+    monkeypatch.setenv("OUTERLOOP_ENDPOINT_LOCALEP_KEY_FILE", str(ep_key))
+    monkeypatch.setenv("OUTERLOOP_ENDPOINT_LOCALEP_MODEL", "open-model-7b")
+    monkeypatch.setenv("OUTERLOOP_ENDPOINT_LOCALEP_API", "chat,responses")
+    monkeypatch.setenv("OUTERLOOP_AUTHOR_ENDPOINT", "localep")
+    monkeypatch.setenv("OUTERLOOP_AUTHOR_MODEL", "open-model-7b")
+    monkeypatch.setenv("REVIEW_HERMES_REPO", str(hermes_repo))
+    monkeypatch.setattr("outerloop.hermes_install.hermes_ready", lambda p: p == hermes_repo)
+
+    rc_h = study_mod.main(
+        [
+            "--target",
+            "owner/repo",
+            "--run-root",
+            str(tmp_path / "r3"),
+            "--backend",
+            "hermes",
+            "--image",
+            str(fake_img),
+        ]
+    )
+    assert rc_h == 0
+    call_h = captured[-1]
+    assert call_h["author_backend"] == "hermes"
+    assert call_h["author_model"] == "open-model-7b[endpoint=localep]"
+    assert "ep-secret-token-777" in call_h["secrets"]
+    assert call_h["harness"].repo_dir == hermes_repo
+
+
+def test_pending_landed_study_does_not_clear_on_prior_same_slot_record() -> None:
+    from outerloop.tick import _pending_landed
+
+    prior = RunRecord(
+        run_id="study-prev-1",
+        target="owner/repo",
+        task_title="study: prev",
+        state=PARKED,
+        pr_url="https://example.test/owner/repo/pull/10",
+        agent_id="study-01",
+        issue_number=50,
+        run_job_id="1001",
+        created=970.0,
+        stage={"role": "study"},
+    )
+    new_pending = {
+        "benchmark": "study:next",
+        "job_id": "1002",
+        "submitted_at": 1000.0,
+        "agent_id": "study-01",
+        "issue_number": 51,
+    }
+    # Prior record on the same slot created 30s earlier must NOT clear the new pending!
+    assert _pending_landed(new_pending, [prior], "owner/repo") is False
+
+    # Same with local compute (no run_job_id) on prior record created < submitted_at
+    prior_local = RunRecord(**{**prior.__dict__, "run_job_id": ""})
+    assert _pending_landed(new_pending, [prior_local], "owner/repo") is False
+
+    # Matching job_id lands cleanly
+    landed_slurm = RunRecord(
+        run_id="study-next-1",
+        target="owner/repo",
+        task_title="study: next",
+        state=RUNNING,
+        agent_id="study-01",
+        issue_number=51,
+        run_job_id="1002",
+        created=995.0,
+        stage={"role": "study"},
+    )
+    assert _pending_landed(new_pending, [prior, landed_slurm], "owner/repo") is True
+
+    # Local compute record created >= submitted_at for the same issue lands cleanly
+    landed_local = RunRecord(**{**landed_slurm.__dict__, "run_job_id": "", "created": 1002.0})
+    assert _pending_landed(new_pending, [prior_local, landed_local], "owner/repo") is True
+
+
+def test_publish_study_rechecks_live_base_scope_required_files_and_verify(tmp_path: Path) -> None:
+    import time
+
+    bare = _seed_study_repo(tmp_path)
+    forge = FakeStudyForge(bare=bare)
+    run_root = tmp_path / "runs-root"
+
+    def _mutate_base_contract(new_contract: str) -> None:
+        w = tmp_path / f"base-mut-{time.time_ns()}"
+        subprocess.run(["git", "clone", "-q", str(bare), str(w)], check=True)
+        (w / ".outerloop.yaml").write_text(new_contract)
+        _git(w, "-c", "user.name=t", "-c", "user.email=t@t", "add", ".outerloop.yaml")
+        _git(w, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "update contract")
+        _git(w, "push", "-q", "origin", "main")
+
+    # Case 1: base contract narrows study.scope.allowed while session runs -> publish refused
+    class _MutatingHarness(FakeStudyHarness):
+        on_run_hook: Any = None
+
+        def run(
+            self, brief_text: str, workspace: Path, resume_session_id: str | None = None
+        ) -> SessionResult:
+            res = super().run(brief_text, workspace, resume_session_id)
+            if self.on_run_hook is not None:
+                self.on_run_hook()
+            return res
+
+    h1 = _MutatingHarness(
+        edits={
+            "src/model/net.py": "BASELINE = 2\n",
+            "reports/s1/README.md": "# Report\n",
+            "reports/s1/tables.md": "| a | 1 |\n",
+            "reports/README.md": "# Studies\n| s1 | ok |\n",
+        }
+    )
+    h1.on_run_hook = lambda: _mutate_base_contract(
+        STUDY_CONTRACT.replace("allowed: [src/model/, reports/]", "allowed: [reports/]")
+    )
+    out1 = live_study(
+        config=StudyRunConfig(target="owner/repo", bot_login=BOT, study_slug="s1"),
+        run_root=run_root,
+        run_id="study-recheck-scope",
+        harness=h1,
+        evaluator=FakeStudyEvaluator(),
+        github=forge,  # type: ignore[arg-type]
+        bot_auth=None,
+        now=1000.0,
+    )
+
+    def _inbox_dump(rid: str) -> str:
+        inbox_dir = run_root / "runs" / rid / "inbox"
+        return "\n".join(p.read_text() for p in sorted(inbox_dir.glob("*.json")))
+
+    assert out1.outcome == "publish-refused"
+    assert forge.pulls == []
+    assert "study scope forbids src/model/net.py" in _inbox_dump("study-recheck-scope")
+
+    # Case 2: base contract adds a new required_file while session runs -> publish refused
+    bare2 = _seed_study_repo(tmp_path / "c2")
+    forge2 = FakeStudyForge(bare=bare2)
+
+    def _mut2() -> None:
+        w = tmp_path / "c2-mut"
+        subprocess.run(["git", "clone", "-q", str(bare2), str(w)], check=True)
+        (w / ".outerloop.yaml").write_text(
+            STUDY_CONTRACT.replace(
+                "required_files: [reports/<study>/README.md, reports/<study>/tables.md]",
+                "required_files: [reports/<study>/README.md, reports/<study>/tables.md, "
+                "reports/<study>/extra.md]",
+            )
+        )
+        _git(w, "-c", "user.name=t", "-c", "user.email=t@t", "add", ".outerloop.yaml")
+        _git(w, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "add req file")
+        _git(w, "push", "-q", "origin", "main")
+
+    h2 = _MutatingHarness(
+        edits={
+            "reports/s2/README.md": "# Report\n",
+            "reports/s2/tables.md": "| a | 1 |\n",
+            "reports/README.md": "# Studies\n| s2 | ok |\n",
+        }
+    )
+    h2.on_run_hook = _mut2
+    out2 = live_study(
+        config=StudyRunConfig(target="owner/repo", bot_login=BOT, study_slug="s2"),
+        run_root=run_root,
+        run_id="study-recheck-req",
+        harness=h2,
+        evaluator=FakeStudyEvaluator(),
+        github=forge2,  # type: ignore[arg-type]
+        bot_auth=None,
+        now=1001.0,
+    )
+    assert out2.outcome == "publish-refused"
+    assert forge2.pulls == []
+    assert "reports/s2/extra.md" in _inbox_dump("study-recheck-req")
+
+    # Case 3: base contract changes verify_command while session runs -> re-verified and refused,
+    # AND secrets in EvalError stderr are redacted in BOTH payload AND message ID!
+    bare3 = _seed_study_repo(tmp_path / "c3")
+    forge3 = FakeStudyForge(bare=bare3)
+
+    def _mut3() -> None:
+        w = tmp_path / "c3-mut"
+        subprocess.run(["git", "clone", "-q", str(bare3), str(w)], check=True)
+        (w / ".outerloop.yaml").write_text(
+            STUDY_CONTRACT.replace(
+                'verify_command: "uv run python -m bench.verify"',
+                "verify_command: \"python -c 'import sys; sys.exit(1)'\"",
+            )
+        )
+        _git(w, "-c", "user.name=t", "-c", "user.email=t@t", "add", ".outerloop.yaml")
+        _git(w, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "stricter verify")
+        _git(w, "push", "-q", "origin", "main")
+
+    class _SelectiveEvaluator:
+        def __init__(self) -> None:
+            self.commands: list[str] = []
+
+        def check(self, workspace: Path, command: str) -> None:
+            self.commands.append(command)
+            if "sys.exit(1)" in command:
+                raise EvalError("new base verify failed with SECRET_EVAL_TOK_888")
+
+    ev3 = _SelectiveEvaluator()
+    h3 = _MutatingHarness(
+        edits={
+            "reports/s3/README.md": "# Report\n",
+            "reports/s3/tables.md": "| a | 1 |\n",
+            "reports/README.md": "# Studies\n| s3 | ok |\n",
+        }
+    )
+    h3.on_run_hook = _mut3
+    out3 = live_study(
+        config=StudyRunConfig(target="owner/repo", bot_login=BOT, study_slug="s3"),
+        run_root=run_root,
+        run_id="study-recheck-verify",
+        harness=h3,
+        evaluator=ev3,
+        github=forge3,  # type: ignore[arg-type]
+        bot_auth=None,
+        now=1002.0,
+        secrets=("SECRET_EVAL_TOK_888",),
+    )
+    assert out3.outcome == "publish-refused"
+    assert forge3.pulls == []
+    assert any("sys.exit(1)" in c for c in ev3.commands)
+    inbox3 = _inbox_dump("study-recheck-verify")
+    assert "base contract verification failed" in inbox3
+    assert "SECRET_EVAL_TOK_888" not in inbox3
+
+    # Case 4: changed verify_command SUCCEEDS -> PR opened with new verification note
+    bare4 = _seed_study_repo(tmp_path / "c4")
+    forge4 = FakeStudyForge(bare=bare4)
+
+    def _mut4() -> None:
+        w = tmp_path / "c4-mut"
+        subprocess.run(["git", "clone", "-q", str(bare4), str(w)], check=True)
+        (w / ".outerloop.yaml").write_text(
+            STUDY_CONTRACT.replace(
+                'verify_command: "uv run python -m bench.verify"',
+                'verify_command: "uv run python -m bench.verify_v2"',
+            )
+        )
+        _git(w, "-c", "user.name=t", "-c", "user.email=t@t", "add", ".outerloop.yaml")
+        _git(w, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "v2 verify")
+        _git(w, "push", "-q", "origin", "main")
+
+    ev4 = FakeStudyEvaluator()
+    h4 = _MutatingHarness(
+        edits={
+            "reports/s4/README.md": "# Report\n",
+            "reports/s4/tables.md": "| a | 1 |\n",
+            "reports/README.md": "# Studies\n| s4 | ok |\n",
+        }
+    )
+    h4.on_run_hook = _mut4
+    out4 = live_study(
+        config=StudyRunConfig(target="owner/repo", bot_login=BOT, study_slug="s4"),
+        run_root=run_root,
+        run_id="study-recheck-verify-ok",
+        harness=h4,
+        evaluator=ev4,
+        github=forge4,  # type: ignore[arg-type]
+        bot_auth=None,
+        now=1003.0,
+    )
+    assert out4.outcome == "studied"
+    assert "bench.verify_v2" in forge4.pulls[0]["body"]
+
+    # Case 5: base contract changes environment -> ends run cleanly (does not loop forever)
+    bare5 = _seed_study_repo(tmp_path / "c5")
+    forge5 = FakeStudyForge(bare=bare5)
+
+    def _mut5() -> None:
+        w = tmp_path / "c5-mut"
+        subprocess.run(["git", "clone", "-q", str(bare5), str(w)], check=True)
+        (w / ".outerloop.yaml").write_text(
+            f"environment:\n  container: /opt/new.sif\n  sha256: {'a' * 64}\n" + STUDY_CONTRACT
+        )
+        _git(w, "-c", "user.name=t", "-c", "user.email=t@t", "add", ".outerloop.yaml")
+        _git(w, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "add env")
+        _git(w, "push", "-q", "origin", "main")
+
+    h5 = _MutatingHarness(
+        edits={
+            "reports/s5/README.md": "# Report\n",
+            "reports/s5/tables.md": "| a | 1 |\n",
+            "reports/README.md": "# Studies\n| s5 | ok |\n",
+        }
+    )
+    h5.on_run_hook = _mut5
+    out5 = live_study(
+        config=StudyRunConfig(target="owner/repo", bot_login=BOT, study_slug="s5"),
+        run_root=run_root,
+        run_id="study-recheck-env",
+        harness=h5,
+        evaluator=FakeStudyEvaluator(),
+        github=forge5,  # type: ignore[arg-type]
+        bot_auth=None,
+        now=1004.0,
+    )
+    assert out5.outcome == "attempt-error"
+    rec5 = load_record(run_root, "study-recheck-env")
+    assert rec5.state == ENDED
+    assert "environment changed" in rec5.ending_note
+
+    # Case 6: transient fetch_origin failure at publish -> parks via refuse() (does NOT end run!)
+    bare6 = _seed_study_repo(tmp_path / "c6")
+    forge6 = FakeStudyForge(bare=bare6)
+
+    def _break_origin() -> None:
+        import shutil
+
+        shutil.rmtree(bare6)
+
+    h6 = _MutatingHarness(
+        edits={
+            "reports/s6/README.md": "# Report\n",
+            "reports/s6/tables.md": "| a | 1 |\n",
+            "reports/README.md": "# Studies\n| s6 | ok |\n",
+        }
+    )
+    h6.on_run_hook = _break_origin
+    out6 = live_study(
+        config=StudyRunConfig(target="owner/repo", bot_login=BOT, study_slug="s6"),
+        run_root=run_root,
+        run_id="study-recheck-transient",
+        harness=h6,
+        evaluator=FakeStudyEvaluator(),
+        github=forge6,  # type: ignore[arg-type]
+        bot_auth=None,
+        now=1005.0,
+    )
+    assert out6.outcome == "publish-refused"
+    rec6 = load_record(run_root, "study-recheck-transient")
+    assert rec6.state == PARKED
+    assert "cannot confirm the base contract" in _inbox_dump("study-recheck-transient")
+
+
+def test_unified_study_slot_occupancy_across_study_intake_and_climb(tmp_path: Path) -> None:
+    from outerloop.runstate import acquire_lease, release_lease
+    from outerloop.tick import (
+        STRANDED_RUNNING_S,
+        ServiceSpec,
+        _study_holds_slot,
+        service_intake,
+        service_self_initiated,
+        service_study,
+        write_pending,
+    )
+
+    c = load_contract(
+        STUDY_CONTRACT.replace("max_active_studies: 2", "max_active_studies: 1").replace(
+            "runs_per_week: 4", "runs_per_week: 6"
+        ),
+        "owner/repo",
+    )
+    now = 1_700_000_000.0
+    spec = ServiceSpec(
+        target="owner/repo",
+        home=tmp_path,
+        run_root=tmp_path,
+        image="",
+        account="",
+        partition="",
+        gpu_partition="gpu",
+        bot_login=BOT,
+        panel="",
+    )
+
+    # Set global operator max_active_attempts = 1
+    (tmp_path / "limits.toml").write_text('[targets."owner/repo"]\nmax_active_attempts = 1\n')
+
+    # 1. Passively parked open study PR holds NO slot in any lane
+    passive_pr = RunRecord(
+        run_id="study-pr-passive",
+        target="owner/repo",
+        task_title="study: passive",
+        state=PARKED,
+        pr_url="https://example.test/owner/repo/pull/1",
+        agent_id="study-01",
+        created=now - 100,
+        stage={"role": "study"},
+    )
+    assert _study_holds_slot(passive_pr, root=tmp_path, now=now) is False
+
+    # 2. Open study PR woken and sleeping on review GPU jobs DOES hold a slot!
+    review_sleeping_pr = RunRecord(
+        run_id="study-pr-review-gpu",
+        target="owner/repo",
+        task_title="study: review-gpu",
+        state=PARKED,
+        pr_url="https://example.test/owner/repo/pull/2",
+        agent_id="study-01",
+        experiment_job_id="999",
+        created=now - 100,
+        stage={"role": "study", "phase": "author-sleep", "afterany": "afterany:999"},
+    )
+    assert _study_holds_slot(review_sleeping_pr, root=tmp_path, now=now) is True
+
+    study_issue = {
+        "number": 80,
+        "title": "Next study",
+        "body": "Run ablation.",
+        "user": {"login": "alice"},
+        "author_association": "OWNER",
+        "labels": [{"name": "outerloop:study"}],
+    }
+    climb_issue = {
+        "number": 81,
+        "title": "Fix my-bench",
+        "body": "Work on my-bench.",
+        "user": {"login": "alice"},
+        "author_association": "OWNER",
+        "labels": [],
+    }
+    forge = FakeStudyForge(bare=tmp_path, issues=[study_issue, climb_issue])
+    compute: Any = _FakeCompute()
+
+    # Passively parked PR does NOT block study, intake, or self-initiated climb
+    assert (
+        service_study(tmp_path, forge, compute, spec, now, c, dry_run=True, records=[passive_pr])
+        is not None
+    )
+    assert (
+        service_intake(tmp_path, forge, compute, spec, now, c, dry_run=True, records=[passive_pr])
+        is not None
+    )
+    assert (
+        service_self_initiated(tmp_path, compute, spec, c, now, dry_run=True, records=[passive_pr])
+        is not None
+    )
+
+    # 3. Open study PR woken under a live wake lease holds a slot across ALL 3 lanes!
+    assert acquire_lease(tmp_path, passive_pr.run_id, "wake:1", "", now - 10)
+    assert _study_holds_slot(passive_pr, root=tmp_path, compute=compute, now=now) is True
+    assert (
+        service_study(tmp_path, forge, compute, spec, now, c, dry_run=True, records=[passive_pr])
+        is None
+    )
+    assert (
+        service_intake(tmp_path, forge, compute, spec, now, c, dry_run=True, records=[passive_pr])
+        is None
+    )
+    assert (
+        service_self_initiated(tmp_path, compute, spec, c, now, dry_run=True, records=[passive_pr])
+        is None
+    )
+    release_lease(tmp_path, passive_pr.run_id)
+
+    # 4. Stranded old RUNNING study behaves consistently across ALL 3 lanes (none counts it!)
+    stranded_study = RunRecord(
+        run_id="study-stranded-1",
+        target="owner/repo",
+        task_title="study: stranded",
+        state=RUNNING,
+        agent_id="study-01",
+        created=now - STRANDED_RUNNING_S - 60,
+        updated=now - STRANDED_RUNNING_S - 60,
+        stage={"role": "study"},
+    )
+    assert (
+        service_study(
+            tmp_path, forge, compute, spec, now, c, dry_run=True, records=[stranded_study]
+        )
+        is not None
+    )
+    assert (
+        service_intake(
+            tmp_path, forge, compute, spec, now, c, dry_run=True, records=[stranded_study]
+        )
+        is not None
+    )
+    assert (
+        service_self_initiated(
+            tmp_path, compute, spec, c, now, dry_run=True, records=[stranded_study]
+        )
+        is not None
+    )
+
+    # 5. Woken study PR sleeping on review GPU jobs blocks all 3 lanes under max_active_attempts=1
+    assert (
+        service_study(
+            tmp_path, forge, compute, spec, now, c, dry_run=True, records=[review_sleeping_pr]
+        )
+        is None
+    )
+    assert (
+        service_intake(
+            tmp_path, forge, compute, spec, now, c, dry_run=True, records=[review_sleeping_pr]
+        )
+        is None
+    )
+    assert (
+        service_self_initiated(
+            tmp_path, compute, spec, c, now, dry_run=True, records=[review_sleeping_pr]
+        )
+        is None
+    )
+
+    # 6. Under operator max_active_attempts=3 (while climb contract width=1), an active study
+    #    must NOT eat into service_intake's climb contract width!
+    (tmp_path / "limits.toml").write_text('[targets."owner/repo"]\nmax_active_attempts = 3\n')
+    assert (
+        service_intake(
+            tmp_path, forge, compute, spec, now, c, dry_run=True, records=[review_sleeping_pr]
+        )
+        is not None
+    )
+    (tmp_path / "limits.toml").write_text('[targets."owner/repo"]\nmax_active_attempts = 1\n')
+
+    # 7. Live study pending blocks BOTH self-initiated climb AND study lane
+    write_pending(tmp_path, "owner/repo", "study:q", "555", now - 10, agent="study-01")
+    assert service_self_initiated(tmp_path, compute, spec, c, now, dry_run=True, records=[]) is None
+    assert service_study(tmp_path, forge, compute, spec, now, c, dry_run=True, records=[]) is None
+
+
+def test_study_pr_body_redacts_experiment_result_and_why(tmp_path: Path) -> None:
+    from outerloop.study import study_pr_body
+
+    forge = FakeStudyForge(bare=tmp_path)
+    body = study_pr_body(
+        target="owner/repo",
+        study_slug="redact-test",
+        agent_id="study-01",
+        issue_number=5,
+        verify_note="ok",
+        report_text="report secret-tok-123",
+        experiments=[
+            {
+                "sleep": 1,
+                "launch": "eval-secret-tok-123",
+                "commit": "abc1234",
+                "why": "check secret-tok-123",
+                "job": "42",
+                "back": True,
+                "exit_code": 0,
+                "result": "stdout leaked secret-tok-123 here",
+            }
+        ],
+        github=forge,  # type: ignore[arg-type]
+        secrets=("secret-tok-123",),
+    )
+    assert "secret-tok-123" not in body
+
+
+def test_context_feeds_at_bounds_huge_blob_without_full_show(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo-huge"
+    (repo / "reports").mkdir(parents=True)
+    (repo / "reports" / "huge.md").write_text("A" * 200_000)
+    _git(repo, "init", "-q", "-b", "main")
+    _git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "add", "-A")
+    _git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "huge")
+    sha = _git(repo, "rev-parse", "HEAD").strip()
+
+    ws = Workspace(root=repo)
+    orig_git = ws.git
+    git_calls: list[tuple[str, ...]] = []
+
+    def spy_git(*args: str) -> str:
+        git_calls.append(args)
+        if args and args[0] == "show":
+            raise AssertionError("must not call `git show` on oversized context feed blob")
+        return orig_git(*args)
+
+    monkeypatch.setattr(ws, "git", spy_git)
+    feeds = context_feeds_at(ws, sha, ["reports/huge.md"])
+    assert len(feeds) == 1
+    assert len(feeds[0][1]) <= MAX_CONTEXT_FEED_CHARS
+    assert "truncated to the context feed budget" in feeds[0][1]
+    assert any(c[:2] == ("cat-file", "-s") for c in git_calls)
+
+
+def test_service_study_preflights_multi_node_before_claiming(tmp_path: Path) -> None:
+    from outerloop.tick import ServiceSpec, service_study
+
+    c = load_contract(
+        STUDY_CONTRACT.replace("    depth_k: 6\n", "    depth_k: 6\n    nodes: 2\n"),
+        "owner/repo",
+    )
+    issue = {
+        "number": 90,
+        "title": "Multi-node study",
+        "body": "Needs 2 nodes.",
+        "user": {"login": "alice"},
+        "author_association": "OWNER",
+        "labels": [{"name": "outerloop:study"}],
+    }
+    forge = FakeStudyForge(bare=tmp_path, issues=[issue])
+    compute: Any = _FakeCompute()
+
+    # Contained deployment must refuse BEFORE claiming the issue
+    spec_contained = ServiceSpec(
+        target="owner/repo",
+        home=tmp_path,
+        run_root=tmp_path,
+        image="/opt/env.sif",
+        account="acct",
+        partition="cpu",
+        gpu_partition="gpu",
+        bot_login=BOT,
+        has_lanes=True,
+    )
+    assert service_study(tmp_path, forge, compute, spec_contained, 10_000.0, c) is None
+    assert forge.comments == {}
+
+    # Local compute (has_lanes=False) must also refuse BEFORE claiming
+    spec_local = ServiceSpec(
+        target="owner/repo",
+        home=tmp_path,
+        run_root=tmp_path,
+        image="",
+        account="",
+        partition="",
+        gpu_partition="",
+        bot_login=BOT,
+        has_lanes=False,
+    )
+    assert service_study(tmp_path, forge, compute, spec_local, 10_000.0, c) is None
+    assert forge.comments == {}
+
+    # Uncontained Slurm (image="", has_lanes=True) with contract.environment container MUST refuse
+    c_env = load_contract(
+        f"environment:\n  container: /opt/target.sif\n  sha256: {'b' * 64}\n"
+        + STUDY_CONTRACT.replace("    depth_k: 6\n", "    depth_k: 6\n    nodes: 2\n"),
+        "owner/repo",
+    )
+    spec_uncontained_slurm = ServiceSpec(
+        target="owner/repo",
+        home=tmp_path,
+        run_root=tmp_path,
+        image="",
+        account="acct",
+        partition="cpu",
+        gpu_partition="gpu",
+        bot_login=BOT,
+        has_lanes=True,
+    )
+    assert service_study(tmp_path, forge, compute, spec_uncontained_slurm, 10_000.0, c_env) is None
+    assert forge.comments == {}
+
+    # Positive control: uncontained Slurm with no contract.environment allows multi-node study!
+    assert (
+        service_study(tmp_path, forge, compute, spec_uncontained_slurm, 10_000.0, c, dry_run=True)
+        is not None
+    )
+
+
+def test_missing_required_files_enforces_exact_case(tmp_path: Path) -> None:
+    ws_dir = tmp_path / "ws"
+    (ws_dir / "reports" / "s1").mkdir(parents=True)
+    (ws_dir / "reports" / "s1" / "readme.md").write_text("# wrong case\n")
+    missing = missing_required_files(ws_dir, ["reports/s1/readme.md"], ["reports/s1/README.md"])
+    assert missing == ["reports/s1/README.md"]
+
+
+def test_study_endpoint_outage_admits_with_study_scope(tmp_path: Path) -> None:
+    from outerloop.endpoints import EndpointUnavailable
+
+    bare = _seed_study_repo(tmp_path)
+    # Starting ref edits `reports/pre.md` (allowed by study.scope, NOT by solver scope.allowed)
+    work = tmp_path / "pre-study"
+    subprocess.run(["git", "clone", "-q", str(bare), str(work)], check=True)
+    _git(work, "checkout", "-q", "-b", "pre-study")
+    (work / "reports" / "pre.md").write_text("# pre-existing study draft\n")
+    _git(work, "-c", "user.name=t", "-c", "user.email=t@t", "add", "-A")
+    _git(work, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "pre")
+    _git(work, "push", "-q", "origin", "pre-study")
+
+    class _OutageHarness(FakeStudyHarness):
+        def run(
+            self, brief_text: str, workspace: Path, resume_session_id: str | None = None
+        ) -> SessionResult:
+            raise EndpointUnavailable("ep", "transient 503")
+
+    forge = FakeStudyForge(bare=bare)
+    run_root = tmp_path / "runs-root"
+    out = live_study(
+        config=StudyRunConfig(
+            target="owner/repo", bot_login=BOT, study_slug="outage-ok", base_ref="pre-study"
+        ),
+        run_root=run_root,
+        run_id="study-outage-1",
+        harness=_OutageHarness(edits={}),
+        evaluator=FakeStudyEvaluator(),
+        github=forge,  # type: ignore[arg-type]
+        bot_auth=None,
+        now=1000.0,
+    )
+    # Must park cleanly (study_out_of_scope allows reports/pre.md!) rather than failing solver scope
+    assert out.outcome == "parked"
+    rec = load_record(run_root, "study-outage-1")
+    assert rec.state == PARKED and rec.stage.get("capacity_wait") is True
+
+
+def test_study_review_topup_gpu_hours_capped_at_1000() -> None:
+    from pydantic import ValidationError
+
+    # Boundary 1000.0 is accepted
+    ok = STUDY_CONTRACT.replace(
+        "    depth_k: 6\n",
+        "    depth_k: 6\n    review_topup: {launches: 1, sleeps: 2, gpu_hours: 1000.0}\n",
+    )
+    parsed = load_contract(ok, "owner/repo")
+    assert parsed.study is not None and parsed.study.budgets.review_topup is not None
+    assert parsed.study.budgets.review_topup.gpu_hours == 1000.0
+
+    # > 1000 rejected with ValidationError
+    bad = STUDY_CONTRACT.replace(
+        "    depth_k: 6\n",
+        "    depth_k: 6\n    review_topup: {launches: 1, sleeps: 2, gpu_hours: 1500}\n",
+    )
+    with pytest.raises(ValidationError, match="<= 1000"):
+        load_contract(bad, "owner/repo")
+
+    # inf rejected with ValidationError
+    inf_bad = STUDY_CONTRACT.replace(
+        "    depth_k: 6\n",
+        "    depth_k: 6\n    review_topup: {launches: 1, sleeps: 2, gpu_hours: .inf}\n",
+    )
+    with pytest.raises(ValidationError):
+        load_contract(inf_bad, "owner/repo")
+
+
+def test_study_evaluator_binds_contract_environment_container(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import hashlib
+
+    target_img = tmp_path / "target-env.sif"
+    target_img.write_bytes(b"fake-target-image")
+    digest = hashlib.sha256(target_img.read_bytes()).hexdigest()
+    env_contract = f"environment:\n  container: {target_img}\n  sha256: {digest}\n" + STUDY_CONTRACT
+    bare = _seed_study_repo(tmp_path, contract_text=env_contract)
+    forge = FakeStudyForge(bare=bare)
+    run_root = tmp_path / "runs-root"
+
+    seen_images: list[str] = []
+
+    class _SpySubprocessEvaluator:
+        def __init__(self, container_image: str = "") -> None:
+            seen_images.append(container_image)
+
+        def check(self, workspace: Path, command: str) -> None:
+            return None
+
+    monkeypatch.setattr("outerloop.orchestrator.SubprocessEvaluator", _SpySubprocessEvaluator)
+    out = live_study(
+        config=StudyRunConfig(target="owner/repo", bot_login=BOT, study_slug="env-bind"),
+        run_root=run_root,
+        run_id="study-env-bind-1",
+        harness=FakeStudyHarness(
+            edits={
+                "reports/env-bind/README.md": "# Report\n",
+                "reports/env-bind/tables.md": "| a | 1 |\n",
+                "reports/README.md": "# Studies\n| env-bind | ok |\n",
+            }
+        ),
+        evaluator=None,
+        github=forge,  # type: ignore[arg-type]
+        bot_auth=None,
+        now=1000.0,
+        eval_image="/opt/deploy-fallback.sif",
+    )
+    assert out.outcome == "studied"
+    assert seen_images == [str(target_img)]
+
+
+def test_live_study_defaults_base_branch_from_forge_on_non_main(tmp_path: Path) -> None:
+    seed = tmp_path / "seed-trunk"
+    (seed / "src" / "model").mkdir(parents=True)
+    (seed / "docs").mkdir()
+    (seed / "reports").mkdir()
+    (seed / "results").mkdir()
+    (seed / ".outerloop.yaml").write_text(STUDY_CONTRACT)
+    (seed / "docs" / "roadmap.md").write_text("# roadmap\n")
+    (seed / "src" / "model" / "net.py").write_text("BASELINE = 1\n")
+    (seed / "reports" / "README.md").write_text("# Studies\n")
+    (seed / "results" / "leader.json").write_text("{}\n")
+    _git(seed, "init", "-q", "-b", "trunk")
+    _git(seed, "-c", "user.name=t", "-c", "user.email=t@t", "add", "-A")
+    _git(seed, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "seed trunk")
+    bare = tmp_path / "origin-trunk.git"
+    subprocess.run(
+        ["git", "-C", str(tmp_path), "clone", "-q", "--bare", str(seed), str(bare)], check=True
+    )
+
+    forge = FakeStudyForge(bare=bare, default_branch_name="trunk")
+    run_root = tmp_path / "runs-root"
+    out = live_study(
+        config=StudyRunConfig(target="owner/repo", bot_login=BOT, study_slug="trunk-s"),
+        run_root=run_root,
+        run_id="study-trunk-1",
+        harness=FakeStudyHarness(
+            edits={
+                "reports/trunk-s/README.md": "# Report\n",
+                "reports/trunk-s/tables.md": "| a | 1 |\n",
+                "reports/README.md": "# Studies\n| trunk-s | ok |\n",
+            }
+        ),
+        evaluator=FakeStudyEvaluator(),
+        github=forge,  # type: ignore[arg-type]
+        bot_auth=None,
+        now=1000.0,
+    )
+    assert out.outcome == "studied"
+    assert forge.pulls[0]["base"]["ref"] == "trunk"
+
+
+def test_pick_study_issue_skips_steward_labeled_issues(tmp_path: Path) -> None:
+    c = load_contract(STUDY_CONTRACT, "owner/repo")
+    dual_labeled = {
+        "number": 95,
+        "title": "Dual labeled",
+        "body": "Steward + study",
+        "user": {"login": "alice"},
+        "author_association": "OWNER",
+        "labels": [{"name": "outerloop:steward"}, {"name": "outerloop:study"}],
+    }
+    study_only = {
+        "number": 96,
+        "title": "Study only",
+        "body": "Run study",
+        "user": {"login": "alice"},
+        "author_association": "OWNER",
+        "labels": [{"name": "outerloop:study"}],
+    }
+    forge = FakeStudyForge(bare=tmp_path, issues=[dual_labeled, study_only])
+    picked = pick_study_issue(forge, "owner/repo", c, BOT)
+    assert picked is not None and picked.number == 96

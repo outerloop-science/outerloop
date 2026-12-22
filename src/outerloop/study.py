@@ -12,7 +12,6 @@ from __future__ import annotations
 import argparse
 import base64
 import logging
-import os
 import re
 import time
 from collections.abc import Sequence
@@ -21,20 +20,13 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Protocol
 
-from outerloop.appauth import add_credential_args
 from outerloop.brief import cap, code_fence
-from outerloop.contract import Benchmark, Contract, _fold, normalize_path
-from outerloop.dispatch import image_file_arg
+from outerloop.contract import Benchmark, Contract, normalize_path
 from outerloop.forge import Forge, forge_from_env, forge_identity
 from outerloop.github import TokenProvider, Workspace, bot_login_from_env, forget_filter_overrides
-from outerloop.harness import (
-    ClaudeModelUnset,
-    Harness,
-    default_binary,
-    default_claude_model,
-    redact,
-)
+from outerloop.harness import Harness, redact
 from outerloop.intake import (
+    has_label,
     issue_claim_state,
     issue_labels,
     qualifying_issue,
@@ -42,8 +34,6 @@ from outerloop.intake import (
 )
 from outerloop.ledger_branch import progress_link
 from outerloop.orchestrator import EvalError, RunConfig, experiments_section
-from outerloop.paths import CONFIG_DIR
-from outerloop.role_runner import build_harness, role_key
 from outerloop.roles import study_spec
 from outerloop.rolespec import RoleSpec
 from outerloop.style import PLAIN_STYLE
@@ -87,9 +77,8 @@ STUDY_RULES = (
     "an effect holds or weakens at scale, revise model or config code cleanly "
     "behind new flags if needed, and write an honest report. Stay focused on "
     "the work order rather than proposing unrelated new ideas.\n\n"
-    "There is NO minimum-delta improvement threshold: negative, null, and mixed "
-    "findings are first-class deliverables when well-evidenced and cleanly "
-    "diagnosed.\n\n"
+    "Negative, null and mixed findings are acceptable if the evidence and "
+    "diagnosis are clear.\n\n"
     "Hard rules:\n"
     "- Edit ONLY the contract's study scope paths listed below. Never touch "
     "forbidden paths or the benchmark ledger (BENCHMARKS.md, results/leader.json).\n"
@@ -216,9 +205,8 @@ def resolve_required_files(contract: Contract, study_slug: str) -> list[str]:
     seen: set[str] = set()
     for entry in entries:
         norm = str(normalize_path(entry.replace("<study>", slug)))
-        folded = str(_fold(normalize_path(norm)))
-        if folded not in seen:
-            seen.add(folded)
+        if norm not in seen:
+            seen.add(norm)
             resolved.append(norm)
     return resolved
 
@@ -242,25 +230,23 @@ def missing_required_files(
     candidate_sha: str = "",
 ) -> list[str]:
     """Required report paths absent, symlinked at any component, or non-regular."""
-    changed_folded = {str(_fold(normalize_path(p))): str(normalize_path(p)) for p in changed}
+    changed_exact = {str(normalize_path(p)) for p in changed}
     missing: list[str] = []
     for rel in required:
         norm = str(normalize_path(rel))
-        folded = str(_fold(normalize_path(norm)))
-        actual = changed_folded.get(folded)
-        if actual is None:
+        if norm not in changed_exact:
             missing.append(norm)
             continue
-        if _has_symlink_component(workspace, actual):
+        if _has_symlink_component(workspace, norm):
             missing.append(norm)
             continue
-        target = workspace / actual
+        target = workspace / norm
         if not target.is_file() or target.is_symlink():
             missing.append(norm)
             continue
         if ws is not None and candidate_sha:
             try:
-                meta = ws.git("ls-tree", candidate_sha, "--", actual).split()
+                meta = ws.git("ls-tree", candidate_sha, "--", norm).split()
             except Exception:
                 meta = []
             if not meta or meta[0] not in ("100644", "100755"):
@@ -325,7 +311,10 @@ def pick_study_issue(
     wanted = contract.study.trigger.issue_label.casefold()
     issues = sorted(github.list_open_issues(repo), key=lambda i: i.get("number", 0))
     for issue in issues:
-        if wanted not in issue_labels(issue):
+        labels = issue_labels(issue)
+        if has_label(labels, "steward"):
+            continue
+        if wanted not in labels:
             continue
         if not qualifying_issue(issue, bot_login):
             continue
@@ -492,7 +481,7 @@ def study_pr_body(
 ) -> str:
     """Render the manual-merge study PR body with redacted report and experiments."""
     redacted_exps = [
-        {**row, "why": redact(str(row.get("why", "")), secrets)} if "why" in row else row
+        {k: redact(v, secrets) if isinstance(v, str) else v for k, v in row.items()}
         for row in experiments
     ]
     exp_lines = experiments_section(redacted_exps)
@@ -520,7 +509,7 @@ def live_study(
     bot_auth: TokenProvider | None,
     now: float,
     secrets: tuple[str, ...] = (),
-    base_branch: str = "main",
+    base_branch: str = "",
     issue_number: int = 0,
     work_order: str = "",
     author_backend: str = "claude",
@@ -530,6 +519,7 @@ def live_study(
     author_limits: dict[str, int] | None = None,
     spec: RoleSpec | None = None,
     dispatch: Any = None,
+    eval_image: str = "",
 ) -> Any:
     """Run one study directly through `attempt.live_attempt` in study mode."""
     from outerloop.attempt import live_attempt
@@ -565,6 +555,7 @@ def live_study(
         task_hypothesis=work_order,
         spec=spec or study_spec(),
         dispatch=dispatch,
+        eval_image=eval_image,
         study_slug=slug,
         base_ref=base_ref,
         study_evaluator=evaluator,
@@ -572,137 +563,65 @@ def live_study(
 
 
 def main(argv: list[str] | None = None) -> int:
+    import signal as _signal
+
     from outerloop.attempt import (
         Terminated,
+        _add_common_run_args,
+        _apply_author_override_and_limits,
+        _disk_preflight,
         _dispatch_settings,
+        _resolve_fresh_author,
+        _run_resume_from_args,
         arm_self_deadline,
         arm_sigterm_containment,
     )
-    from outerloop.orchestrator import SubprocessEvaluator
 
     arm_sigterm_containment()
 
     parser = argparse.ArgumentParser(description="Run or resume one autonomous scientific study.")
-    parser.add_argument("--target", default="", help="owner/repo (required unless --resume)")
-    parser.add_argument("--run-root", required=True, type=Path)
-    parser.add_argument("--resume", default="", help="resume a parked study run by run_id")
-    parser.add_argument("--agent-id", default=STUDY_DEFAULT_AGENT_ID)
+    _add_common_run_args(
+        parser,
+        default_agent_id=STUDY_DEFAULT_AGENT_ID,
+        default_max_turns=120,
+        default_session_minutes=90,
+    )
     parser.add_argument("--study-slug", default="")
-    parser.add_argument("--base-branch", default="")
     parser.add_argument("--base-ref", default="", help="optional starting ref or PR head")
-    parser.add_argument(
-        "--image", default="", type=image_file_arg, help="container image for session+verify"
-    )
-    parser.add_argument("--uncontained", action="store_true", help="run without a container")
-    parser.add_argument(
-        "--author-backend",
-        "--backend",
-        dest="backend",
-        default=os.environ.get("OUTERLOOP_AUTHOR_BACKEND", "claude"),
-    )
-    parser.add_argument("--claude-bin", default=default_binary("claude"))
-    parser.add_argument("--codex-bin", default=default_binary("codex"))
-    parser.add_argument("--model", default=None)
-    parser.add_argument("--author-bound", action="store_true")
-    parser.add_argument("--author-overridden", action="store_true")
-    parser.add_argument("--author-limits", default="")
-    parser.add_argument("--max-turns", type=int, default=120)
-    parser.add_argument("--session-minutes", type=int, default=90)
-    parser.add_argument("--job-minutes", type=int, default=0)
-    parser.add_argument("--deadline-margin-s", type=float, default=120.0)
-    parser.add_argument("--account", default=os.environ.get("OUTERLOOP_ACCOUNT", ""))
-    parser.add_argument("--partition", default=os.environ.get("OUTERLOOP_PARTITION", ""))
-    parser.add_argument("--gpu-partition", default=os.environ.get("OUTERLOOP_GPU_PARTITION", ""))
-    parser.add_argument("--gpu-account", default=os.environ.get("OUTERLOOP_GPU_ACCOUNT", ""))
-    add_credential_args(parser)
-    parser.add_argument(
-        "--key-file",
-        default=os.environ.get("OUTERLOOP_CLAUDE_KEY_FILE", str(CONFIG_DIR / "claude_key")),
-    )
-    parser.add_argument("--issue", type=int, default=0)
     parser.add_argument("--work-order", default="")
     parser.add_argument("--work-order-b64", default="")
     args = parser.parse_args(argv)
+    _apply_author_override_and_limits(args, parser)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
+    if not args.image and not args.uncontained:
+        parser.error("--image is required (or pass --uncontained explicitly, dev only)")
+
+    forge = forge_from_env(args.pat_file, args.github_app_file)
+    bot_auth = forge.credential()
 
     if args.resume:
-        # Delegate parked study wakes straight to attempt.main so leases,
-        # backend/model/limits persistence, drift checks, and PR comments share
-        # the exact same kernel code path.
-        import sys
-
-        from outerloop import attempt
-
-        resume_argv = [
-            "outerloop.attempt",
-            "--resume",
-            args.resume,
-            "--run-root",
-            str(args.run_root),
-            *(["--image", args.image] if args.image else ["--uncontained"]),
-            "--account",
-            args.account,
-            "--partition",
-            args.partition,
-            "--gpu-partition",
-            args.gpu_partition,
-            "--gpu-account",
-            args.gpu_account,
-            "--max-turns",
-            str(args.max_turns),
-            "--session-minutes",
-            str(args.session_minutes),
-            "--job-minutes",
-            str(args.job_minutes),
-        ]
-        if args.pat_file:
-            resume_argv += ["--pat-file", args.pat_file]
-        if args.github_app_file:
-            resume_argv += ["--github-app-file", args.github_app_file]
-        old_argv = sys.argv
-        try:
-            sys.argv = resume_argv
-            return attempt.main()
-        finally:
-            sys.argv = old_argv
+        return _run_resume_from_args(args, parser, forge, bot_auth)
 
     if not args.target:
         parser.error("--target is required unless --resume is set")
-    if not args.image and not args.uncontained:
-        parser.error("--image is required (or pass --uncontained explicitly, dev only)")
     try:
         agent_id = validate_study_agent_id(args.agent_id)
         base_ref = validate_base_ref(args.base_ref)
     except ValueError as exc:
         parser.error(str(exc))
-    if args.backend == "claude" and not args.model:
-        try:
-            args.model = default_claude_model()
-        except ClaudeModelUnset as exc:
-            parser.error(str(exc))
 
-    api_key = role_key(args.key_file, backend=args.backend)
-    forge = forge_from_env(args.pat_file, args.github_app_file)
-    bot_auth = forge.credential()
-    spec = study_spec(max_turns=args.max_turns, walltime_s=args.session_minutes * 60)
-    binary = args.codex_bin if args.backend == "codex" else args.claude_bin
-    harness = build_harness(
-        api_key,
-        spec,
-        backend=args.backend,
-        binary=binary,
-        model=args.model,
-        container_image=args.image,
+    spec, harness, _api_key, secrets = _resolve_fresh_author(
+        args, parser, spec_fn=study_spec, extra_secrets=forge.secrets()
     )
-    evaluator = SubprocessEvaluator(container_image=args.image)
-    dispatch = _dispatch_settings(args) if (args.account or args.partition) else None
+    if not _disk_preflight(args, forge):
+        return 3
 
+    dispatch = _dispatch_settings(args)
     armed = arm_self_deadline(args.job_minutes, args.deadline_margin_s)
     if armed:
         log.info("self-deadline armed: Terminated in %ds", armed)
 
     try:
-        base_branch = args.base_branch or forge.default_branch(args.target)
         stamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%S")
         slug = sanitize_study_slug(
             args.study_slug or (f"issue-{args.issue}" if args.issue else "study"),
@@ -714,22 +633,16 @@ def main(argv: list[str] | None = None) -> int:
             if args.work_order_b64
             else args.work_order
         )
-        limits_dict: dict[str, int] = {
-            "session_max_turns": args.max_turns,
-            "session_minutes": args.session_minutes,
-            "attempt_job_minutes": args.job_minutes or (args.session_minutes + 20),
-            "followup_job_minutes": args.session_minutes + 20,
-        }
-        if args.author_limits:
-            import json as _json
-
-            from outerloop.limits import bound_limits
-
-            parsed = bound_limits(_json.loads(args.author_limits))
-            if parsed is not None:
-                from dataclasses import asdict
-
-                limits_dict = asdict(parsed)
+        limits_dict: dict[str, int] = (
+            dict(args.author_limits)
+            if args.author_limits is not None
+            else {
+                "session_max_turns": args.max_turns,
+                "session_minutes": args.session_minutes,
+                "attempt_job_minutes": args.job_minutes or (args.session_minutes + 20),
+                "followup_job_minutes": args.session_minutes + 20,
+            }
+        )
         outcome = live_study(
             config=StudyRunConfig(
                 target=args.target,
@@ -741,28 +654,27 @@ def main(argv: list[str] | None = None) -> int:
             run_root=args.run_root,
             run_id=run_id,
             harness=harness,
-            evaluator=evaluator,
+            evaluator=None,
             github=forge,
             bot_auth=bot_auth,
             now=time.time(),
-            secrets=(api_key, *forge.secrets()),
-            base_branch=base_branch,
+            secrets=secrets,
+            base_branch=args.base_branch,
             issue_number=args.issue,
             work_order=work_order,
-            author_backend=args.backend,
-            author_key_file=str(Path(args.key_file).expanduser()),
+            author_backend=args.author_backend,
+            author_key_file=args.key_file,
             author_model=args.model or "",
             author_overridden=args.author_overridden,
             author_limits=limits_dict,
             spec=spec,
             dispatch=dispatch,
+            eval_image=args.image,
         )
     except Terminated as exc:
         log.error("self-deadline fired before containment: %s", exc)
         return 3
     finally:
-        import signal as _signal
-
         _signal.alarm(0)
     print(f"outcome={outcome.outcome} pr={outcome.pr_url or '-'} report={outcome.report_path}")
     return 0

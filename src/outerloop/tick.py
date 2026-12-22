@@ -833,11 +833,12 @@ def _merge_blessed_pr(
         reason = why_not(record, pr, dial, tip, contains_base)
         if reason:
             from outerloop.markers import has_marker, marker
+            from outerloop.study import is_study_record
 
             reason = redact(reason, _client_secrets(github))
             log.info("merge of %s#%s waits: %s", record.target, number, reason)
-            if dial != "auto":
-                # a manual-merge PR is a human's to merge; nothing to explain
+            if dial != "auto" or is_study_record(record):
+                # a manual-merge or study PR is a human's to merge; nothing to explain
                 return False
             try:
                 comments = github.list_comments(record.target, number)
@@ -1265,9 +1266,14 @@ def sweep(
                             run_dir(root, record.run_id), record, github, bot_login, now, pr
                         )
                         # a held ledger defers close_if_done, which would leave a busy
-                        # author's jobs running past the merge; merge once it clears
-                        merged = record.target not in ledger_blocked and _merge_blessed_pr(
-                            root, record, github, pr, holder, now, bot_login
+                        # author's jobs running past the merge; merge once it clears.
+                        # Study PRs are always manual-merge: skip the self-merge check.
+                        from outerloop.study import is_study_record
+
+                        merged = (
+                            not is_study_record(record)
+                            and record.target not in ledger_blocked
+                            and _merge_blessed_pr(root, record, github, pr, holder, now, bot_login)
                         )
                         if merged:
                             ending = close_if_done(
@@ -2575,17 +2581,121 @@ def clear_pending(root: Path, target: str, agent: str = "") -> None:
     _pending_path(root, target, agent).unlink(missing_ok=True)
 
 
-def _pending_landed(pending: dict[str, Any], records: list[RunRecord], target: str) -> bool:
-    agent = str(pending.get("agent_id", ""))
+def _pending_landed(
+    pending: dict[str, Any],
+    records: list[RunRecord],
+    target: str,
+    *,
+    agent_fallback: str = "",
+) -> bool:
+    agent = str(pending.get("agent_id") or agent_fallback)
     job_id = str(pending.get("job_id", ""))
     if agent.startswith("intake-"):
         return any(r.target == target and r.run_job_id == job_id for r in records)
+    if agent.startswith("study-"):
+        submitted_at = float(pending["submitted_at"])
+        issue_no = int(pending.get("issue_number") or 0)
+        return any(
+            r.target == target
+            and (
+                (bool(job_id) and r.run_job_id == job_id)
+                or (
+                    not r.run_job_id
+                    and r.agent_id == agent
+                    and r.created >= submitted_at
+                    and (not issue_no or r.issue_number == issue_no)
+                )
+            )
+            for r in records
+        )
     return any(
         r.target == target
         and r.created >= float(pending["submitted_at"]) - 60
         and (not agent or r.agent_id == agent)
         for r in records
     )
+
+
+def _study_holds_slot(
+    record: RunRecord,
+    *,
+    root: Path | None = None,
+    compute: Compute | None = None,
+    now: float = 0.0,
+    lease_ttl_s: float = DEFAULT_LEASE_TTL_S,
+) -> bool:
+    """True while a study occupies a concurrency slot (`max_active_studies` and
+    global `max_active_attempts`). A parked open study PR waiting passively on
+    human review holds no slot; a running study, a pre-PR study, or an open
+    study PR woken under a live wake lease or sleeping on active follow-up jobs
+    or capacity DOES."""
+    if record.state == ENDED:
+        return False
+    if record.state != PARKED or not record.pr_url:
+        return True
+    stage = record.stage or {}
+    if (
+        record.experiment_job_id
+        or stage.get("phase")
+        or stage.get("afterany")
+        or stage.get("capacity_wait")
+    ):
+        return True
+    if root is not None:
+        lease = read_lease(root, record.run_id)
+        if lease is not None:
+            alive = _holder_alive(compute, lease.holder_job_id) if compute is not None else None
+            if not lease_is_stale(lease, now, lease_ttl_s, alive):
+                return True
+    return False
+
+
+def _active_global_attempts(
+    root: Path,
+    target: str,
+    records: list[RunRecord],
+    compute: Compute,
+    now: float,
+    *,
+    lease_ttl_s: float = DEFAULT_LEASE_TTL_S,
+) -> tuple[int, int]:
+    """Single source of truth for global and non-study active attempt counts.
+
+    Returns `(total_active, non_study_active)` for `target`, filtering stranded
+    `RUNNING` records identically across all lanes, counting studies iff
+    `_study_holds_slot` is true (including live wake leases), and counting live
+    unlanded pending markers.
+    """
+    from outerloop.study import STUDY_AGENT_PREFIX, is_study_record
+
+    stranded_cutoff = now - STRANDED_RUNNING_S
+    total = 0
+    non_study = 0
+    for r in records:
+        if r.target != target or r.state == ENDED:
+            continue
+        if r.state == RUNNING and max(r.updated, r.created) <= stranded_cutoff:
+            continue
+        if is_study_record(r):
+            if _study_holds_slot(r, root=root, compute=compute, now=now, lease_ttl_s=lease_ttl_s):
+                total += 1
+        else:
+            total += 1
+            non_study += 1
+    for agent, pending in list_pendings(root, target):
+        marker_agent = str(pending.get("agent_id") or agent)
+        if _pending_landed(pending, records, target, agent_fallback=agent):
+            continue
+        alive = _holder_alive(compute, str(pending.get("job_id", "")))
+        expired = now - float(pending.get("submitted_at", 0.0)) > PENDING_TTL_S
+        if alive is True or (not expired and alive is not False):
+            total += 1
+            if not (
+                marker_agent.startswith(STUDY_AGENT_PREFIX)
+                or str(pending.get("benchmark", "")).startswith("study:")
+            ):
+                non_study += 1
+    return total, non_study
 
 
 def _attempt_width(contract: Any) -> int:
@@ -3037,9 +3147,8 @@ def service_self_initiated(
         # sets every width to zero)
         operator = read_limits(root)
         operator_slots = operator.slot_list(spec.target)
-        width = minimum(
-            _attempt_width(contract), operator.value(spec.target, "max_active_attempts")
-        )
+        operator_cap = operator.value(spec.target, "max_active_attempts")
+        width = minimum(_attempt_width(contract), operator_cap)
         assert width is not None
         # WIDTH: every live pending marker occupies a slot; landed ones
         # clear; dead ones become per-benchmark tombstones and free theirs.
@@ -3050,17 +3159,17 @@ def service_self_initiated(
         nonslot_busy = False
         for agent, pending in list_pendings(root, spec.target):
             marker_agent = "" if not pending.get("agent_id") else agent
+            submitted_at = float(pending["submitted_at"])
+            landed = _pending_landed(pending, records, spec.target, agent_fallback=agent)
+            expired = now - submitted_at > PENDING_TTL_S
             if marker_agent.startswith(STUDY_AGENT_PREFIX) or str(
                 pending.get("benchmark", "")
             ).startswith("study:"):
-                continue  # studies have their own concurrency and weekly caps
-            submitted_at = float(pending["submitted_at"])
+                continue  # studies stay out of climb slots, nonslot_busy, and weekly cap
             # A slotted marker lands only when ITS OWN record appears —
             # matching on target+time alone would let a sibling slot's
             # record clear a still-live marker (terra #173). A legacy
             # marker names no slot, so it keeps the lax match.
-            landed = _pending_landed(pending, records, spec.target)
-            expired = now - submitted_at > PENDING_TTL_S
             if landed:
                 clear_pending(root, spec.target, marker_agent)
             elif (alive := _holder_alive(compute, str(pending.get("job_id", "")))) is True or (
@@ -3084,12 +3193,13 @@ def service_self_initiated(
                 clear_pending(root, spec.target, marker_agent)
         stranded_cutoff = now - STRANDED_RUNNING_S
         for r in records:
-            if r.target == spec.target and r.state != ENDED and not is_study_record(r):
-                if r.state == RUNNING and max(r.updated, r.created) <= stranded_cutoff:
-                    continue  # stranded: pick ignores it, so must occupancy
-                occupied.add(r.agent_id)
-                if not _SLOT_AGENT_RE.fullmatch(r.agent_id):
-                    nonslot_busy = True
+            if r.target != spec.target or r.state == ENDED or is_study_record(r):
+                continue
+            if r.state == RUNNING and max(r.updated, r.created) <= stranded_cutoff:
+                continue  # stranded: pick ignores it, so must occupancy
+            occupied.add(r.agent_id)
+            if not _SLOT_AGENT_RE.fullmatch(r.agent_id):
+                nonslot_busy = True
         if nonslot_busy:
             # steward and intake keep their pre-width one-run-per-target
             # exclusivity: width applies AMONG self-initiated slots, it
@@ -3097,6 +3207,10 @@ def service_self_initiated(
             return None
         if len(occupied) >= width:
             return None
+        if operator_cap is not None:
+            total_active, _ = _active_global_attempts(root, spec.target, records, compute, now)
+            if total_active >= operator_cap:
+                return None
         slot_agent = _free_agent_slot(occupied, width, operator_slots)
         while slot_agent is not None and _claim_author_error(spec, slot_agent, author_errors):
             occupied.add(slot_agent)
@@ -3385,14 +3499,13 @@ def service_study(
             records = list_runs(root)
 
         occupied_study: set[str] = set()
-        total_active = 0
         live_pending_issues: set[int] = set()
         week_ago = now - 7 * 24 * 3600
         queued_study_week = 0
         for agent, pending in list_pendings(root, target):
             marker_agent = str(pending.get("agent_id") or agent)
             submitted_at = float(pending.get("submitted_at", 0.0))
-            landed = _pending_landed(pending, records, target)
+            landed = _pending_landed(pending, records, target, agent_fallback=agent)
             expired = now - submitted_at > PENDING_TTL_S
             alive = _holder_alive(compute, str(pending.get("job_id", "")))
             if landed:
@@ -3400,7 +3513,6 @@ def service_study(
                     clear_pending(root, target, marker_agent)
                 continue
             if alive is True or (not expired and alive is not False):
-                total_active += 1
                 issue_no = int(pending.get("issue_number") or 0)
                 if issue_no:
                     live_pending_issues.add(issue_no)
@@ -3425,6 +3537,7 @@ def service_study(
             log.info("study lane paused (api outage: %s)", paused)
             return None
 
+        stranded_cutoff = now - STRANDED_RUNNING_S
         study_week_used = queued_study_week
         for r in records:
             if r.target != target:
@@ -3433,10 +3546,9 @@ def service_study(
                 study_week_used += 1
             if r.state == ENDED:
                 continue
-            total_active += 1
-            # Only RUNNING or experiment-sleeping studies occupy `max_active_studies`;
-            # an open study PR waiting on a human does not block new studies.
-            if is_study_record(r) and (r.state == RUNNING or not r.pr_url):
+            if r.state == RUNNING and max(r.updated, r.created) <= stranded_cutoff:
+                continue
+            if is_study_record(r) and _study_holds_slot(r, root=root, compute=compute, now=now):
                 occupied_study.add(r.agent_id)
 
         if study_week_used >= study_runs_per_week(contract):
@@ -3444,7 +3556,22 @@ def service_study(
         max_studies = int(study_cfg.budgets.max_active_studies)
         if len(occupied_study) >= max_studies:
             return None
-        if global_cap is not None and total_active >= global_cap:
+        if global_cap is not None:
+            total_active, _ = _active_global_attempts(root, target, records, compute, now)
+            if total_active >= global_cap:
+                return None
+
+        if int(getattr(study_cfg.budgets, "nodes", 1) or 1) > 1 and (
+            spec.image or getattr(contract, "environment", None) is not None or not spec.has_lanes
+        ):
+            where = "contained (a container image is set)" if spec.has_lanes else "on local compute"
+            log.error(
+                "study not launched: contract.study asks for %d nodes but this deployment "
+                "runs %s; multi-node jobs need an uncontained Slurm deployment "
+                "(OUTERLOOP_UNCONTAINED=1)",
+                study_cfg.budgets.nodes,
+                where,
+            )
             return None
 
         if (
@@ -3614,15 +3741,10 @@ def service_intake(
         if operator_width is not None:
             if records is None:
                 records = list_runs(root)
-            active_attempts = sum(r.target == target and r.state != ENDED for r in records)
-            for _, pending in list_pendings(root, target):
-                if _pending_landed(pending, records, target):
-                    continue
-                alive = _holder_alive(compute, str(pending.get("job_id", "")))
-                expired = now - float(pending["submitted_at"]) > PENDING_TTL_S
-                if alive is True or (not expired and alive is not False):
-                    active_attempts += 1
-            if active_attempts >= min(operator_width, _attempt_width(contract)):
+            total_active, non_study_active = _active_global_attempts(
+                root, target, records, compute, now
+            )
+            if total_active >= operator_width or non_study_active >= _attempt_width(contract):
                 return None
         limits = limits if limits is not None else effective_limits(contract.budgets)
         task = pick_issue(github, target, contract, spec.bot_login)
