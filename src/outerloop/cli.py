@@ -1219,7 +1219,12 @@ def main(argv: list[str] | None = None) -> int:
     )
     up.add_argument("--dry-run", action="store_true", help="print the command and exit")
     sub.add_parser("harness", help="inspect or upgrade harness installations", add_help=False)
+    sub.add_parser("study", help="run or resume an autonomous scientific study", add_help=False)
     argv = sys.argv[1:] if argv is None else list(argv)
+    if argv[:1] == ["study"]:
+        from outerloop import study
+
+        return study.main(argv[1:])
     if argv[:1] == ["harness"]:
         from outerloop.harness_cli import main as harness_main
 

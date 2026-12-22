@@ -38,7 +38,7 @@ from outerloop.attempt import (
 )
 from outerloop.contract import Contract, contract_text_in_tree, load_contract
 from outerloop.dispatch import image_file_arg
-from outerloop.forge import Forge, forge_from_env, forge_identity, is_kernel_post
+from outerloop.forge import Forge, forge_from_env, forge_identity
 from outerloop.github import (
     TokenProvider,
     Workspace,
@@ -56,15 +56,19 @@ from outerloop.harness import (
 )
 from outerloop.intake import (
     CLAIM_MARKER,
+    OUTAGE_RELEASE_MARKER,
     RELEASE_MARKER,
     IssueTask,
     infer_benchmark,
+    issue_claim_state,
     issue_labels,
+    lane_marker,
     qualifying_issue,
+    reconcile_lane_claims,
 )
 from outerloop.ledger_branch import progress_link
 from outerloop.ledger_events import display_leader, measurement_pending, queue_pending
-from outerloop.markers import has_label, has_marker, marker
+from outerloop.markers import has_label
 from outerloop.orchestrator import draw_run_seed, steward_out_of_scope
 from outerloop.paths import CONFIG_DIR
 from outerloop.progress import fmt_metric
@@ -90,7 +94,7 @@ log = logging.getLogger(__name__)
 # claim is released AND does not count toward MAX_STEWARD_ATTEMPTS — the
 # API being down is the orchestrator's failure, not the work order's.
 # (RELEASE_MARKER itself lives in intake.py, next to CLAIM_MARKER.)
-OUTAGE_MARKER = marker("outage-release")
+OUTAGE_MARKER = OUTAGE_RELEASE_MARKER
 # TOTAL claims after which the lane stops retrying a work order: a
 # persistently-failing order must not become a paid retry loop — three
 # sessions is the escalate-to-a-human point
@@ -214,37 +218,10 @@ def pick_steward_issue(
         if not qualifying_issue(issue, bot_login):
             continue
         number = int(issue["number"])
-        # last marker wins (comments arrive in creation order): the issue is
-        # claimed iff the most recent claim/release event is a claim. Total
-        # claims cap retries: released-but-thrice-attempted orders wait for
-        # a human, not a fourth session.
-        claimed = False
-        attempts = 0
-        outage_releases = 0
-        for c in github.list_comments(repo, number):
-            # The markers are the BOT'S protocol: only its own comments
-            # move the claim state. On a public repo, a stranger posting
-            # a release (or an outage release) must be able to neither
-            # free a claimed order, nor burn its attempts, nor erase them
-            # into an unbounded paid retry loop.
-            if not is_kernel_post(c, bot_login):
-                continue
-            body = str(c.get("body", ""))
-            if has_marker(body, "claimed"):
-                claimed = True
-                attempts += 1
-            if has_marker(body, "claim-released"):
-                claimed = False
-                if has_marker(body, "outage-release"):
-                    # an API outage is our failure, not the order's: the
-                    # claim it released does not count toward the cap —
-                    # but outage releases have their OWN cap, or a
-                    # permanent refusal would retry forever
-                    attempts = max(0, attempts - 1)
-                    outage_releases += 1
-        if claimed or attempts >= MAX_STEWARD_ATTEMPTS:
+        state = issue_claim_state(github.list_comments(repo, number), bot_login)
+        if state.claimed or state.attempts >= MAX_STEWARD_ATTEMPTS:
             continue
-        if outage_releases >= MAX_OUTAGE_RELEASES:
+        if state.outage_releases >= MAX_OUTAGE_RELEASES:
             continue  # persistent refusals escalate to a human too
         text = f"{issue.get('title', '')}\n{issue.get('body') or ''}"
         benchmark = infer_benchmark(text, contract)
@@ -270,69 +247,23 @@ def release_orphaned_claims(
     limit: int = 2,
     *,
     bot_login: str,
+    live_pending_issues: set[int] | None = None,
 ) -> int:
-    """Post release markers for claimed work orders whose runs are DEAD.
-
-    A killed steward job never comments (no signal reaches processes on
-    some clusters; the sweep ends the record from Slurm truth) — so the
-    tick reconciles: a claimed, steward-labeled issue whose newest matching
-    run record is ENDED-without-merge gets its claim released; a claimed
-    issue with NO record at all is released once the claim is stale
-    (submit succeeded but the job died pre-record). Bounded per tick.
-    """
-    if not bot_login.strip():
-        log.warning("reconciliation: empty bot_login; refusing to scan claims")
-        return 0
-    released = 0
-    for issue in github.list_open_issues(repo):
-        if released >= limit:
-            break
-        labels = issue_labels(issue)
-        if not has_label(labels, "steward"):
-            continue
-        number = int(issue.get("number", 0))
-        claimed = False
-        claim_time = ""
-        for c in github.list_comments(repo, number):
-            if not is_kernel_post(c, bot_login):
-                continue  # same identity gate as pick_steward_issue
-            body = str(c.get("body", ""))
-            if has_marker(body, "claimed"):
-                claimed = True
-                claim_time = str(c.get("created_at", ""))
-            if has_marker(body, "claim-released"):
-                claimed = False
-        if not claimed:
-            continue
-        mine = [r for r in records if r.issue_number == number and r.agent_id.startswith("steward")]
-        dead = (
-            bool(mine)
-            and all(r.state == ENDED for r in mine)
-            and not any(r.ending == "merged" for r in mine)
-        )
-        stale_no_record = not mine and _older_than(claim_time, now, stale_s)
-        if dead or stale_no_record:
-            github.comment(
-                repo,
-                number,
-                f"{RELEASE_MARKER}\nThe claiming run ended without a merged PR "
-                f"(killed or crashed); claim released for retry "
-                f"(up to {MAX_STEWARD_ATTEMPTS} total attempts).",
-            )
-            released += 1
-    return released
-
-
-def _older_than(iso_timestamp: str, now: float, seconds: float) -> bool:
-    """Best-effort staleness from an ISO-8601 GitHub timestamp; unparseable
-    reads as NOT stale (never release on bad data)."""
-    from datetime import datetime
-
-    try:
-        then = datetime.fromisoformat(iso_timestamp.replace("Z", "+00:00")).timestamp()
-    except (ValueError, AttributeError):
-        return False
-    return now - then > seconds
+    """Post release markers for claimed steward work orders whose runs are DEAD."""
+    return reconcile_lane_claims(
+        github,
+        repo,
+        records,
+        now,
+        lane="steward",
+        label_match=lambda labels: has_label(labels, "steward"),
+        agent_prefix="steward",
+        max_attempts=MAX_STEWARD_ATTEMPTS,
+        bot_login=bot_login,
+        stale_s=stale_s,
+        limit=limit,
+        live_pending_issues=live_pending_issues,
+    )
 
 
 def steward_brief(contract_text: str, contract: Contract, work_order: str, benchmark: str) -> str:
@@ -475,15 +406,15 @@ def live_steward(
             return paths
 
         if issue_number:
-            already = any(
-                has_marker(str(c.get("body", "")), "claimed")
-                for c in github.list_comments(config.target, issue_number)
+            state = issue_claim_state(
+                github.list_comments(config.target, issue_number), config.bot_login
             )
-            if not already:
+            if not state.claimed:
                 github.comment(
                     config.target,
                     issue_number,
-                    f"{CLAIM_MARKER}\nPicked up by the steward as run `{run_id}` "
+                    f"{CLAIM_MARKER}\n{lane_marker('steward')}\n"
+                    f"Picked up by the steward as run `{run_id}` "
                     f"(benchmark `{config.benchmark}`). A report will follow here.",
                 )
 

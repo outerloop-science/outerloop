@@ -44,6 +44,7 @@ if TYPE_CHECKING:
 
 from outerloop.brief import BriefInputs, BudgetState, Task, build_brief, render
 from outerloop.contract import (
+    RECORD_PATHS,
     Benchmark,
     Contract,
     Regression,
@@ -518,6 +519,8 @@ class RunConfig:
         import re
 
         if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", self.agent_id or ""):
+            if not self.benchmark and self.agent_id.startswith("study-"):
+                return f"feat/study/{self.agent_id}"
             return f"feat/auto/{self.agent_id}"
         return "feat/auto/agent-01"
 
@@ -697,6 +700,38 @@ def steward_out_of_scope(paths: Sequence[str], contract: Contract) -> list[str]:
         # case-insensitive checkout, Solvers/ IS solvers/
         if any(candidate == sp or sp in candidate.parents for sp in solver):
             violations.append(path)  # solver territory: never the steward's
+            continue
+        if not any(candidate == a or a in candidate.parents for a in allowed):
+            violations.append(path)
+    return violations
+
+
+def study_out_of_scope(paths: Sequence[str], contract: Contract) -> list[str]:
+    """Changed paths the STUDY role may not touch.
+
+    Enforces `contract.study.scope.allowed`, always-forbidden paths, and
+    `RECORD_PATHS` (`BENCHMARKS.md`, `results/leader.json`). Unlike
+    `steward_out_of_scope`, paths inside `contract.scope.allowed` are allowed
+    when declared in `contract.study.scope.allowed` so studies can revise
+    model/config code behind new flags alongside reports. No `study` section
+    in the contract means everything is out of scope.
+    """
+    if contract.study is None:
+        return list(paths)
+    allowed = [_fold(normalize_path(entry)) for entry in contract.study.scope.allowed]
+    records = [_fold(normalize_path(entry)) for entry in RECORD_PATHS]
+    violations = []
+    for path in paths:
+        if path_is_forbidden(path, contract):
+            violations.append(path)
+            continue
+        try:
+            candidate = _fold(normalize_path(path))
+        except Exception:
+            violations.append(path)
+            continue
+        if any(candidate == rp or rp in candidate.parents for rp in records):
+            violations.append(path)
             continue
         if not any(candidate == a or a in candidate.parents for a in allowed):
             violations.append(path)
@@ -1396,6 +1431,7 @@ def attempt_once(
     line_memory: str = "",
     line_divergence: str = "",
     guidance: str = "",
+    context_feeds: Sequence[tuple[str, str]] = (),
     resume_session_id: str = "",
     inbox_seq: int = 0,
     on_inbox_delivered: Callable[[int], None] | None = None,
@@ -1420,6 +1456,8 @@ def attempt_once(
     on_meter: Callable[[int, int, float], None] | None = None,
     scope_validator: Callable[[list[str], Contract], list[str]] = out_of_scope,
     submit_preflight: Callable[[], SubmitPreflight] | None = None,
+    study_slug: str = "",
+    study_gate: Callable[[str, Sequence[str]], tuple[bool, str]] | None = None,
 ) -> AttemptResult:
     """One implement→evaluate→verify cycle in an existing clean workspace.
 
@@ -1464,8 +1502,23 @@ def attempt_once(
     the budgets come from the benchmark's `depth_k` / `sleep_k`.
     """
     contract = load_contract(contract_text, config.target)
-    bench = contract.benchmark(config.benchmark)
-    spec = spec or author_spec()
+    if study_slug:
+        from outerloop.roles import study_spec as _study_spec
+        from outerloop.study import (
+            study_benchmark,
+            study_brief,
+            study_budget_ceilings,
+        )
+
+        if contract.study is None:
+            raise ValueError("contract declares no study configuration")
+        bench = study_benchmark(contract, study_slug)
+        spec = spec or _study_spec()
+        if scope_validator is out_of_scope:
+            scope_validator = study_out_of_scope
+    else:
+        bench = contract.benchmark(config.benchmark)
+        spec = spec or author_spec()
 
     def _ruler(sha: str) -> str:
         """Best-effort provenance: a git read must never fail the climb."""
@@ -1484,7 +1537,12 @@ def attempt_once(
     if not spec.execution.can_execute:
         raise ValueError("attempt_once runs an editing role; the spec must allow execution")
     if not spec.scope:
-        spec = dc_replace(spec, scope=tuple(contract.scope.allowed))
+        scope_list = (
+            contract.study.scope.allowed
+            if study_slug and contract.study is not None
+            else contract.scope.allowed
+        )
+        spec = dc_replace(spec, scope=tuple(scope_list))
 
     if resume_session_id and not getattr(harness, "supports_resume", True):
         # same optional-attr idiom as the panel policy
@@ -1499,6 +1557,7 @@ def attempt_once(
         or line_memory
         or line_divergence
         or guidance
+        or context_feeds
         or brief_baseline is not None
     ):
         # a resume skips build_brief entirely (the session already carries this
@@ -1514,7 +1573,7 @@ def attempt_once(
         raise ValueError(
             "resume_session_id resumes an existing session (no fresh brief); the brief-only "
             "inputs (task_hypothesis/lessons/recent_reports/report_archive/created/"
-            "line_ref/line_memory/line_divergence/guidance/brief_baseline) have no "
+            "line_ref/line_memory/line_divergence/guidance/context_feeds/brief_baseline) have no "
             "effect on a resume — omit them"
         )
 
@@ -1552,13 +1611,30 @@ def attempt_once(
         else 0
     )
 
-    launch_ceiling, sleep_ceiling, hour_ceiling = contract.budgets.ceilings(bench, review_topup)
-    topup_note = contract.budgets.review_topup.note(review_topup)
+    if study_slug:
+        launch_ceiling, sleep_ceiling, hour_ceiling = study_budget_ceilings(contract, review_topup)
+        study_topup = contract.study.budgets.review_topup if contract.study is not None else None
+        topup_note = study_topup.note(review_topup) if study_topup is not None else ""
+    else:
+        launch_ceiling, sleep_ceiling, hour_ceiling = contract.budgets.ceilings(bench, review_topup)
+        topup_note = contract.budgets.review_topup.note(review_topup)
 
     def _write_budget() -> None:
-        from outerloop.syscall import write_run_budget
+        from outerloop.syscall import write_budget, write_run_budget
 
         if launcher is None and on_replies is None:
+            return
+        if study_slug:
+            write_budget(
+                workspace,
+                launches_remaining=max(0, launch_ceiling - launches_used),
+                sleeps_remaining=max(0, sleep_ceiling - sleeps_used),
+                gpu_hours_remaining=(
+                    max(0.0, hour_ceiling - gpu_hours_used) if bench.total_gpus else None
+                ),
+                review_topup=topup_note if review_topup else "",
+                open_pr=on_withdraw is not None,
+            )
             return
         write_run_budget(
             workspace,
@@ -1672,49 +1748,66 @@ def attempt_once(
         if role_result.ok:
             _ack(messages)
     else:
-        task = make_task(contract, config.benchmark, baseline, hypothesis=task_hypothesis)
-        brief = build_brief(
-            BriefInputs(
-                task=task,
-                contract_text=contract_text,
-                ruler=ruler
-                if bench.verification == "gate"
-                else (
-                    "Self-reported mode: submit --claimed-value <number> "
-                    "--claimed-baseline <number>. Both values are author claims; "
-                    "scope and improvement floors apply. The kernel runs no "
-                    "evaluation, suite check or panel."
-                ),
-                channels=contract.channels.model_dump(exclude_defaults=True),
-                verification=bench.verification,
-                lessons=lessons,
-                recent_reports=recent_reports,
-                report_archive=report_archive,
-                budget=dc_replace(
-                    config.budget,
-                    gpu_hours_remaining=max(0.0, hour_ceiling - gpu_hours_used),
-                )
-                if bench.gpus and launcher is not None
-                else config.budget,
-                # the launch/sleep tool is advertised ONLY when it is wired
-                # (never a tool the author cannot actually call)
-                launch_budget=launch_ceiling if launcher is not None else 0,
-                syscalls=launcher is not None
-                or (bench.verification == "self_report" and on_replies is not None),
-                sleep_budget=sleep_ceiling if launcher is not None else 0,
-                # GPU benchmarks: the compute meter the author budgets against
-                gpu_hour_budget=(hour_ceiling if launcher is not None and bench.gpus else 0.0),
-                review_topup=topup_note,
-                eval_minutes_default=bench.eval_minutes or 0,
-                line_ref=line_ref,
-                memory=line_memory,
-                line_divergence=line_divergence,
+        if study_slug:
+            prompt = study_brief(
+                contract_text,
+                contract,
+                task_hypothesis,
+                study_slug,
+                context_feeds=context_feeds,
                 guidance=guidance,
-            ),
-            created=created,
-        )
+                syscalls=launcher is not None,
+                launch_budget=launch_ceiling if launcher is not None else 0,
+                sleep_budget=sleep_ceiling if launcher is not None else 0,
+                gpu_hour_budget=(
+                    hour_ceiling if launcher is not None and bench.total_gpus else 0.0
+                ),
+            )
+        else:
+            task = make_task(contract, config.benchmark, baseline, hypothesis=task_hypothesis)
+            brief = build_brief(
+                BriefInputs(
+                    task=task,
+                    contract_text=contract_text,
+                    ruler=ruler
+                    if bench.verification == "gate"
+                    else (
+                        "Self-reported mode: submit --claimed-value <number> "
+                        "--claimed-baseline <number>. Both values are author claims; "
+                        "scope and improvement floors apply. The kernel runs no "
+                        "evaluation, suite check or panel."
+                    ),
+                    channels=contract.channels.model_dump(exclude_defaults=True),
+                    verification=bench.verification,
+                    lessons=lessons,
+                    recent_reports=recent_reports,
+                    report_archive=report_archive,
+                    budget=dc_replace(
+                        config.budget,
+                        gpu_hours_remaining=max(0.0, hour_ceiling - gpu_hours_used),
+                    )
+                    if bench.gpus and launcher is not None
+                    else config.budget,
+                    # the launch/sleep tool is advertised ONLY when it is wired
+                    # (never a tool the author cannot actually call)
+                    launch_budget=launch_ceiling if launcher is not None else 0,
+                    syscalls=launcher is not None
+                    or (bench.verification == "self_report" and on_replies is not None),
+                    sleep_budget=sleep_ceiling if launcher is not None else 0,
+                    # GPU benchmarks: the compute meter the author budgets against
+                    gpu_hour_budget=(hour_ceiling if launcher is not None and bench.gpus else 0.0),
+                    review_topup=topup_note,
+                    eval_minutes_default=bench.eval_minutes or 0,
+                    line_ref=line_ref,
+                    memory=line_memory,
+                    line_divergence=line_divergence,
+                    guidance=guidance,
+                    context_feeds=tuple(context_feeds),
+                ),
+                created=created,
+            )
+            prompt = render(brief)
         messages = pending_messages(inbox_dir, inbox_seq)
-        prompt = render(brief)
         if messages:
             prompt += "\n\n" + _render_author_inbox(
                 messages,
@@ -1996,8 +2089,13 @@ def attempt_once(
                         "checkpoint" if stale_submit else "submit" if request.submit else "launch"
                     )
                     # Preserve scope entries as written, bounded by count and length.
-                    allowed = ", ".join(contract.scope.allowed[:10])
-                    if len(contract.scope.allowed) > 10:
+                    scope_entries = (
+                        contract.study.scope.allowed
+                        if study_slug and contract.study is not None
+                        else contract.scope.allowed
+                    )
+                    allowed = ", ".join(scope_entries[:10])
+                    if len(scope_entries) > 10:
                         allowed += ", …"
                     if len(allowed) > 1000:
                         allowed = allowed[:997] + "…"
@@ -2121,15 +2219,20 @@ def attempt_once(
                 _decision(request, "base moved; checkpointed without compute")
                 # Budget only the effective checkpoint, never the rejected compute.
                 request = SyscallRequest(launches=())
-            # suite siblings' paired evals are charged as if measured (the
-            # suite phase decides at measurement; a budget over-charges)
-            suite_gpus = tuple(b.total_gpus for b in contract.benchmarks if b.name != bench.name)
+            suite_gpus = (
+                ()
+                if study_slug or bench.verification == "self_report"
+                else tuple(b.total_gpus for b in contract.benchmarks if b.name != bench.name)
+            )
             # a `baseline: cached` gate with a warm cache runs ONE main eval
             # (the candidate); charge what will actually run (terra #178)
-            main_evals = 0 if bench.verification == "self_report" else 2
-            if bench.verification == "self_report":
-                suite_gpus = ()
-            if request.submit and bench.verification == "gate" and bench.baseline == "cached":
+            main_evals = 0 if (study_slug or bench.verification == "self_report") else 2
+            if (
+                not study_slug
+                and request.submit
+                and bench.verification == "gate"
+                and bench.baseline == "cached"
+            ):
                 from outerloop.measure import read_baseline_cache
 
                 cache_dir = getattr(measurer, "baseline_cache", None)
@@ -2166,7 +2269,11 @@ def attempt_once(
             request = clamp_concurrency(
                 request,
                 gpus=bench.total_gpus,
-                max_concurrent_gpus=contract.budgets.max_concurrent_gpus,
+                max_concurrent_gpus=(
+                    contract.study.budgets.max_concurrent_gpus
+                    if study_slug and contract.study is not None
+                    else contract.budgets.max_concurrent_gpus
+                ),
             )
             if not problem:
                 if stale_submit:
@@ -2378,12 +2485,22 @@ def attempt_once(
                     tree_rejected=True,
                     note="ended without a submit",
                 )
-            if launcher is not None and getattr(harness, "supports_resume", True):
+            if (
+                not study_slug
+                and launcher is not None
+                and getattr(harness, "supports_resume", True)
+            ):
                 return AttemptResult(
                     outcome="no-improvement", session=session, note="ended without a submit"
                 )
         if submitted is None:
             measured = tuple(changed_paths())
+            if study_slug and not measured:
+                return AttemptResult(
+                    outcome="no-change",
+                    session=session,
+                    note="study session made no changes",
+                )
         # Scope BEFORE the snapshot: an out-of-scope tree is never snapshotted
         # OR measured — the out-of-scope edit could be to the ruler itself. This
         # early exit keeps the snapshot off a rejected tree; measure_and_decide
@@ -2418,6 +2535,47 @@ def attempt_once(
                 run_seed=run_seed,
                 panel_transcript="\n\n".join(panel_sections),
                 panel_rounds=panel_reads,
+            )
+        if study_slug and study_gate is not None:
+            passed, gate_note = study_gate(candidate_sha, measured)
+            if passed:
+                return AttemptResult(
+                    outcome="studied",
+                    candidate_sha=candidate_sha,
+                    measured_paths=measured,
+                    session=session,
+                    submit_report=(submitted.report if submitted else "") or session.final_text,
+                    note=gate_note,
+                )
+            if submitted is not None and _can_resume() and not refused_once:
+                refused_once = True
+                presealed = ""
+                failed = _resume(
+                    Message(
+                        0,
+                        "note",
+                        "kernel",
+                        inbox_thread,
+                        time.time(),
+                        f"refusal:study-gate:{session.session_id}:{inbox_seq}",
+                        {
+                            "text": (
+                                "Your study submission did not pass verification. "
+                                "Fix the reported issue and submit again."
+                            ),
+                            "quoted_text": gate_note,
+                        },
+                        origin=inbox_dir.name,
+                    )
+                )
+                if failed is not None:
+                    return failed
+                continue
+            return AttemptResult(
+                outcome="study-gate-failed",
+                tree_rejected=True,
+                session=session,
+                note=gate_note,
             )
         if bench.verification == "self_report":
             assert submitted is not None

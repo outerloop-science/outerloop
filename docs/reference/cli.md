@@ -23,6 +23,7 @@ world-writable, or it is refused.
 | [`upgrade`](#upgrade) | upgrade the installed package |
 | [`harness`](#harness) | inspect or upgrade harness installations |
 | [`tick`](#tick) | run one tick now, or keep ticking in the foreground |
+| [`study`](#study) | run or resume an autonomous scientific study |
 | [`status`](#status) | show local runs and endpoint outages, read-only |
 | [`pr`](#pr) | list, comment on, merge or close local forge pull requests |
 | [`limits`](#limits) | show live operator ceilings and fleet GPU usage |
@@ -294,3 +295,34 @@ and sequence gaps; damaged chains exit 1. Missing legacy files show "no trajecto
 and exit 0. JSON output is an event array, or an object with `events` and `problems`
 when verification is requested. This command is read-only.
 See [Run trajectory](../design/trajectory.md) for the format and limits.
+
+## study
+
+Run or resume one autonomous scientific study against a repository whose
+`.outerloop.yaml` defines a `study:` block. Study pull requests never
+auto-merge.
+
+```
+outerloop study --target TARGET --run-root PATH [--study-slug SLUG]
+                [--issue NUMBER] [--base-branch BRANCH] [--base-ref REF]
+                [--image IMAGE | --uncontained] [--resume RUN_ID]
+```
+
+| Flag | Default | Meaning |
+| --- | --- | --- |
+| `--target` | required unless `--resume` | target repository, `owner/repo` |
+| `--run-root` | required | state root for run records and workspaces |
+| `--resume` | empty | resume a parked study run after its launched jobs finish |
+| `--study-slug` | Derived from the issue number, or `study` when no issue is given. | slug substituted for `<study>` in required report paths |
+| `--issue` | `0` | optional work-order issue number to claim and report back to |
+| `--base-branch` | repo default branch | base branch for the pull request |
+| `--base-ref` | empty | optional ref or PR head to start the study branch from |
+| `--image` / `--uncontained` | required | container image for session and verification, or explicit uncontained dev flag |
+
+`outerloop study` shares the standard backend, model, credential, dispatch,
+limit, and disk-preflight flags with `outerloop attempt` (`--author-backend` /
+`--backend`, `--model`, `--codex-config`, `--claude-bin`, `--codex-bin`,
+`--key-file`, `--pat-file`, `--github-app-file`, `--account`, `--partition`,
+`--gpu-partition`, `--gpu-account`, `--max-turns`, `--session-minutes`,
+`--job-minutes`, `--deadline-margin-s`, `--min-free-gb`, `--agent-id`,
+`--work-order`, `--work-order-b64`).

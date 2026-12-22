@@ -35,7 +35,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
 
-from outerloop.contract import CONTRACT_NAME, find_contract, read_guidance
+from outerloop.contract import CONTRACT_NAME, find_contract, read_context_feeds, read_guidance
 from outerloop.forge import BODY_EDIT_MARKER as _BODY_EDIT_MARKER
 from outerloop.forge import body_with_addendum, candidate_row_body
 from outerloop.markers import with_kernel_marker
@@ -1931,6 +1931,65 @@ def contract_at(ws: Any, sha: str) -> str:
     return found[1]
 
 
+def _blob_at(ws: Any, sha: str, name: str, *, max_bytes: int | None = None) -> str | None:
+    """Read a regular-file blob at `sha` via git objects; refuses symlinks.
+
+    When `max_bytes` is set, checks `git cat-file -s` before reading so a huge
+    committed blob is bounded via a capped stream instead of buffered in full.
+    """
+    try:
+        meta = ws.git("ls-tree", sha, "--", name).split()
+        if not meta or meta[0] not in ("100644", "100755"):
+            return None
+        spec = f"{sha}:{name}"
+        if max_bytes is not None:
+            size = int(ws.git("cat-file", "-s", spec).strip())
+            if size > max_bytes:
+                root = getattr(ws, "root", None)
+                if not isinstance(root, Path):
+                    return None
+                _guard_git_dir(root)
+                import select
+                import time
+
+                proc = subprocess.Popen(
+                    ["git", "-C", str(root), *SAFE_GIT_FLAGS, "cat-file", "blob", spec],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    env=_git_env(None, root),
+                )
+                try:
+                    assert proc.stdout is not None
+                    fd = proc.stdout.fileno()
+                    chunks: list[bytes] = []
+                    remaining = max_bytes + 1
+                    deadline = time.monotonic() + 10.0
+                    while remaining > 0:
+                        wait = deadline - time.monotonic()
+                        if wait <= 0:
+                            raise subprocess.TimeoutExpired(proc.args, 10.0)
+                        ready, _, _ = select.select([fd], [], [], wait)
+                        if not ready:
+                            raise subprocess.TimeoutExpired(proc.args, 10.0)
+                        chunk = os.read(fd, remaining)
+                        if not chunk:
+                            break
+                        chunks.append(chunk)
+                        remaining -= len(chunk)
+                    proc.stdout.close()
+                finally:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait(timeout=5)
+                return b"".join(chunks).decode("utf-8", errors="replace")
+        return ws.git("show", spec)
+    except (GitError, ValueError, OSError, subprocess.TimeoutExpired):
+        return None
+
+
 def guidance_at(ws: Any, sha: str, mode: str) -> tuple[str, str]:
     """The target's guidance texts at `sha` via Workspace.git — the same git
     objects `contract_at` reads the contract from (a wake reads guidance at
@@ -1940,15 +1999,18 @@ def guidance_at(ws: Any, sha: str, mode: str) -> tuple[str, str]:
     cannot read outside the repo or into `.outerloop/`; it is refused as
     empty guidance, like a missing path."""
 
-    def read(name: str) -> str | None:
-        try:
-            # ls-tree names the MODE first: only a regular file is read — a
-            # path through a symlinked directory never resolves in the tree
-            meta = ws.git("ls-tree", sha, "--", name).split()
-            if not meta or meta[0] not in ("100644", "100755"):
-                return None
-            return ws.git("show", f"{sha}:{name}")
-        except GitError:
-            return None
+    return read_guidance(lambda name: _blob_at(ws, sha, name), mode)
 
-    return read_guidance(read, mode)
+
+def context_feeds_at(ws: Any, sha: str, paths: Sequence[str]) -> tuple[tuple[str, str], ...]:
+    """Read base-ref context feed blobs at `sha` via Workspace.git.
+
+    Uses the exact same git-object reader as `guidance_at`: never reads the
+    working tree, refuses symlink blobs (mode 120000) and symlinked parent
+    directories, and bounds blob reads before loading into memory."""
+    if not paths:
+        return ()
+    from outerloop.contract import MAX_CONTEXT_FEED_CHARS
+
+    max_bytes = MAX_CONTEXT_FEED_CHARS * 4
+    return read_context_feeds(lambda name: _blob_at(ws, sha, name, max_bytes=max_bytes), paths)

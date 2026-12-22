@@ -22,9 +22,16 @@ def _gpu_budget(root: Path, record: RunRecord) -> float | None:
     try:
         with path.open() as stream:
             contract = load_contract(stream.read(MAX_CONTRACT_BYTES + 1), record.target)
-        budget = contract.budgets.gpu_hours_per_run
-        if record.stage.get("review_topup"):
-            budget += contract.budgets.review_topup.gpu_hours
+        from outerloop.study import is_study_record
+
+        if is_study_record(record) and contract.study is not None:
+            budget = contract.study.budgets.gpu_hours_per_run
+            topup = contract.study.budgets.review_topup
+        else:
+            budget = contract.budgets.gpu_hours_per_run
+            topup = contract.budgets.review_topup
+        if topup is not None and record.stage.get("review_topup"):
+            budget += topup.gpu_hours
         return budget
     except (OSError, ValueError):
         return None

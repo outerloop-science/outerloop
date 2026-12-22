@@ -186,6 +186,7 @@ class TickReport:
     intake: tuple[str, str] = ("", "")  # (issue tag, job_id) when one was claimed
     self_initiated: tuple[str, str] = ("", "")  # (benchmark, job_id) when one launched
     steward: tuple[str, str] = ("", "")  # (issue tag, job_id) when a stewardship launched
+    study: tuple[str, str] = ("", "")  # (issue tag, job_id) when a study launched
     disk: tuple[str, ...] = ()  # preflight warnings (home entries are warn-only)
     launch_blocked: bool = False  # disk preflight or operator hold turned launch lanes off
     shed: tuple[str, ...] = ()  # ended runs whose workspaces housekeeping removed
@@ -768,10 +769,13 @@ def _merge_blessed_pr(
 
     def why_not(record: RunRecord, pr: dict, dial: str, tip: str, contains_base: bool) -> str:
         """Return the first reason this PR cannot be merged now, or "" when it can."""
+        from outerloop.study import is_study_record
+
         head = str((pr.get("head") or {}).get("sha", ""))
         checks = (
             (record.state != PARKED, "the run is not parked"),
             (record.agent_id.startswith("steward"), "a steward's PR is a human's to merge"),
+            (is_study_record(record), "a study PR is a human's to merge"),
             (
                 not record.auto_blessed_head,
                 "no head was blessed at publish"
@@ -829,11 +833,12 @@ def _merge_blessed_pr(
         reason = why_not(record, pr, dial, tip, contains_base)
         if reason:
             from outerloop.markers import has_marker, marker
+            from outerloop.study import is_study_record
 
             reason = redact(reason, _client_secrets(github))
             log.info("merge of %s#%s waits: %s", record.target, number, reason)
-            if dial != "auto":
-                # a manual-merge PR is a human's to merge; nothing to explain
+            if dial != "auto" or is_study_record(record):
+                # a manual-merge or study PR is a human's to merge; nothing to explain
                 return False
             try:
                 comments = github.list_comments(record.target, number)
@@ -1181,6 +1186,8 @@ def sweep(
     attempt counters, no dispatch.
     """
     woken: list[tuple[str, str]] = []
+    woken_study_ids: set[str] = set()
+    study_cap_cache: dict[str, int] = {}
     deferred: list[str] = []
     reaped: list[str] = []
     stuck: list[str] = []
@@ -1261,9 +1268,14 @@ def sweep(
                             run_dir(root, record.run_id), record, github, bot_login, now, pr
                         )
                         # a held ledger defers close_if_done, which would leave a busy
-                        # author's jobs running past the merge; merge once it clears
-                        merged = record.target not in ledger_blocked and _merge_blessed_pr(
-                            root, record, github, pr, holder, now, bot_login
+                        # author's jobs running past the merge; merge once it clears.
+                        # Study PRs are always manual-merge: skip the self-merge check.
+                        from outerloop.study import is_study_record
+
+                        merged = (
+                            not is_study_record(record)
+                            and record.target not in ledger_blocked
+                            and _merge_blessed_pr(root, record, github, pr, holder, now, bot_login)
                         )
                         if merged:
                             ending = close_if_done(
@@ -1302,6 +1314,8 @@ def sweep(
                 stuck,
                 github,
                 bot_login,
+                woken_study_ids=woken_study_ids,
+                study_cap_cache=study_cap_cache,
             )
         except Exception as exc:
             log.warning("sweep failed on %s: %s: %s", record.run_id, type(exc).__name__, exc)
@@ -1456,7 +1470,15 @@ def service_research_log(
             report = report_path.read_text()
         except OSError:
             continue
-        outcome = record.ending or ("improved" if record.state == PARKED else "ended")
+        from outerloop.study import is_study_record
+
+        outcome = record.ending or (
+            "studied"
+            if is_study_record(record) and record.state == PARKED
+            else "improved"
+            if record.state == PARKED
+            else "ended"
+        )
         if _publish_ledger_entry(github, spec.target, root, record, outcome, report, marker, state):
             published += 1
     return published
@@ -1757,6 +1779,127 @@ def _poll_targets(record: RunRecord) -> list[str]:
     return [t for t in afterany.split(":")[1:] if t]
 
 
+def _study_max_active(
+    root: Path,
+    record: RunRecord,
+    github: Any,
+    cache: dict[str, int],
+) -> int:
+    """Resolve `contract.study.budgets.max_active_studies` for `record.target`."""
+    if record.target in cache:
+        return cache[record.target]
+    from outerloop.contract import StudyBudgets, load_contract
+
+    raw: str | None = None
+    if github is not None:
+        try:
+            branch = str((record.stage or {}).get("base_branch") or "")
+            if not branch:
+                branch = github.default_branch(record.target)
+            raw = _contract_text(github, record.target, branch)
+        except Exception:
+            raw = None
+    if raw is None:
+        ws_path = run_dir(root, record.run_id) / "ws"
+        if ws_path.is_dir():
+            try:
+                from outerloop.github import Workspace, contract_at
+
+                base_sha = str((record.stage or {}).get("base_sha") or "HEAD")
+                raw = contract_at(Workspace(root=ws_path), base_sha)
+            except Exception:
+                raw = None
+    cap = StudyBudgets().max_active_studies
+    if raw is not None:
+        try:
+            contract = load_contract(raw, record.target)
+            if contract.study is not None:
+                cap = int(contract.study.budgets.max_active_studies)
+        except Exception:
+            pass
+    cache[record.target] = cap
+    return cap
+
+
+def _can_wake_parked_study_pr(
+    root: Path,
+    record: RunRecord,
+    compute: Compute,
+    now: float,
+    lease_ttl_s: float,
+    github: Any,
+    woken_study_ids: set[str],
+    study_cap_cache: dict[str, int],
+) -> bool:
+    """Reserve study and global capacity before waking a passively parked study PR."""
+    from outerloop.study import STUDY_AGENT_PREFIX, is_study_record
+
+    if not is_study_record(record) or not record.pr_url:
+        return True
+    if _study_holds_slot(record, root=root, compute=compute, now=now, lease_ttl_s=lease_ttl_s):
+        return True
+
+    fresh_records = list_runs(root)
+    stranded_cutoff = now - STRANDED_RUNNING_S
+    active_studies = 0
+    for r in fresh_records:
+        if r.target != record.target or r.state == ENDED or not is_study_record(r):
+            continue
+        if r.state == RUNNING and max(r.updated, r.created) <= stranded_cutoff:
+            continue
+        if r.run_id in woken_study_ids or _study_holds_slot(
+            r, root=root, compute=compute, now=now, lease_ttl_s=lease_ttl_s
+        ):
+            active_studies += 1
+    for agent, pending in list_pendings(root, record.target):
+        marker_agent = str(pending.get("agent_id") or agent)
+        if not (
+            str(pending.get("benchmark", "")).startswith("study:")
+            or (not pending.get("benchmark") and marker_agent.startswith(STUDY_AGENT_PREFIX))
+        ):
+            continue
+        if _pending_landed(pending, fresh_records, record.target, agent_fallback=agent):
+            continue
+        alive = _holder_alive(compute, str(pending.get("job_id", "")))
+        expired = now - float(pending.get("submitted_at", 0.0)) > PENDING_TTL_S
+        if alive is True or (not expired and alive is not False):
+            active_studies += 1
+
+    max_studies = _study_max_active(root, record, github, study_cap_cache)
+    if active_studies >= max_studies:
+        log.info(
+            "sweep: study PR %s waits for a study slot (%d/%d active)",
+            record.run_id,
+            active_studies,
+            max_studies,
+        )
+        return False
+
+    global_cap = read_limits(root).value(record.target, "max_active_attempts")
+    if global_cap is not None:
+        total_active, _ = _active_global_attempts(
+            root, record.target, fresh_records, compute, now, lease_ttl_s=lease_ttl_s
+        )
+        extra_woken = sum(
+            1
+            for r in fresh_records
+            if r.target == record.target
+            and r.run_id in woken_study_ids
+            and not _study_holds_slot(
+                r, root=root, compute=compute, now=now, lease_ttl_s=lease_ttl_s
+            )
+        )
+        if total_active + extra_woken >= global_cap:
+            log.info(
+                "sweep: study PR %s waits for global attempt capacity (%d/%d active)",
+                record.run_id,
+                total_active + extra_woken,
+                global_cap,
+            )
+            return False
+    return True
+
+
 def _sweep_one(
     root: Path,
     compute: Compute,
@@ -1773,6 +1916,9 @@ def _sweep_one(
     stuck: list[str],
     github: Any = None,
     bot_login: str = "",
+    *,
+    woken_study_ids: set[str] | None = None,
+    study_cap_cache: dict[str, int] | None = None,
 ) -> None:
     # Leases first: a LIVE wake in flight owns this run — even the stuck
     # verdict must wait for it (its session may be the one that succeeds).
@@ -1862,7 +2008,18 @@ def _sweep_one(
     job_ids = _poll_targets(record)
     if not job_ids:
         if messages:
+            woken_ids = woken_study_ids if woken_study_ids is not None else set()
+            cap_cache = study_cap_cache if study_cap_cache is not None else {}
+            if not _can_wake_parked_study_pr(
+                root, record, compute, now, lease_ttl_s, github, woken_ids, cap_cache
+            ):
+                deferred.append(record.run_id)
+                return
             wake(record, "inbox messages", "inbox")
+            from outerloop.study import is_study_record
+
+            if is_study_record(record):
+                woken_ids.add(record.run_id)
             return
         # No job ids to poll. A BLIND PARK (the measurer could not read Slurm,
         # so `MeasurementPending` carried no ids) still hibernated with a
@@ -2198,8 +2355,29 @@ def tick(
             if launch_ok and intake_job is None and contract is not None
             else None
         )
+        study_job = (
+            service_study(
+                root,
+                github,
+                compute,
+                spec,
+                now,
+                contract,
+                dry_run=service_dry_run,
+                records=tick_records,
+                author_errors=author_errors,
+            )
+            if launch_ok and intake_job is None and steward_job is None and contract is not None
+            else None
+        )
         self_job = None
-        if launch_ok and intake_job is None and steward_job is None and contract is not None:
+        if (
+            launch_ok
+            and intake_job is None
+            and steward_job is None
+            and study_job is None
+            and contract is not None
+        ):
             try:
                 self_job = service_self_initiated(
                     root,
@@ -2224,6 +2402,7 @@ def tick(
             disk_health.warnings(),
             not launch_ok,
             steward_job,
+            study_job,
         )
     # The coalesce marker is stamped by the CALLER at real completion time (see
     # main / mark_tick_complete) — not here with the start-of-tick `now`, which
@@ -2319,6 +2498,7 @@ def replace_report(
     disk_warnings: list[str] | None = None,
     launch_blocked: bool = False,
     steward_job: tuple[str, str] | None = None,
+    study_job: tuple[str, str] | None = None,
 ) -> TickReport:
     from dataclasses import replace as dc_replace
 
@@ -2329,6 +2509,7 @@ def replace_report(
         disk=tuple(disk_warnings or ()),
         launch_blocked=launch_blocked,
         steward=steward_job or ("", ""),
+        study=study_job or ("", ""),
     )
 
 
@@ -2368,7 +2549,9 @@ def pick_self_initiated(
     counts toward cooldown with a crash-loop floor, so alternating
     pre-record failures can't ping-pong every tick (terra #172 r2/r3).
     """
-    mine = [r for r in records if r.target == target]
+    from outerloop.study import is_study_record
+
+    mine = [r for r in records if r.target == target and not is_study_record(r)]
 
     def stranded(r: RunRecord) -> bool:
         return r.state == RUNNING and now - max(r.updated, r.created) > STRANDED_RUNNING_S
@@ -2495,7 +2678,7 @@ def list_pendings(root: Path, target: str) -> list[tuple[str, dict[str, Any]]]:
         if name == stem:
             agent = ""
         elif name.startswith(stem + "@") and re.fullmatch(
-            r"(?:agent|intake)-\d+", name[len(stem) + 1 :]
+            r"(?:agent|intake|study)-\d+", name[len(stem) + 1 :]
         ):
             agent = name[len(stem) + 1 :]
         else:
@@ -2510,16 +2693,26 @@ def list_pendings(root: Path, target: str) -> list[tuple[str, dict[str, Any]]]:
 
 
 def write_pending(
-    root: Path, target: str, benchmark: str, job_id: str, now: float, agent: str = ""
+    root: Path,
+    target: str,
+    benchmark: str,
+    job_id: str,
+    now: float,
+    agent: str = "",
+    issue_number: int = 0,
 ) -> None:
     path = _pending_path(root, target, agent)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".tmp")
-    tmp.write_text(
-        json.dumps(
-            {"benchmark": benchmark, "job_id": job_id, "submitted_at": now, "agent_id": agent}
-        )
-    )
+    payload: dict[str, object] = {
+        "benchmark": benchmark,
+        "job_id": job_id,
+        "submitted_at": now,
+        "agent_id": agent,
+    }
+    if issue_number:
+        payload["issue_number"] = issue_number
+    tmp.write_text(json.dumps(payload))
     os.replace(tmp, path)
 
 
@@ -2527,17 +2720,123 @@ def clear_pending(root: Path, target: str, agent: str = "") -> None:
     _pending_path(root, target, agent).unlink(missing_ok=True)
 
 
-def _pending_landed(pending: dict[str, Any], records: list[RunRecord], target: str) -> bool:
-    agent = str(pending.get("agent_id", ""))
+def _pending_landed(
+    pending: dict[str, Any],
+    records: list[RunRecord],
+    target: str,
+    *,
+    agent_fallback: str = "",
+) -> bool:
+    agent = str(pending.get("agent_id") or agent_fallback)
     job_id = str(pending.get("job_id", ""))
     if agent.startswith("intake-"):
         return any(r.target == target and r.run_job_id == job_id for r in records)
+    if str(pending.get("benchmark", "")).startswith("study:") or (
+        not pending.get("benchmark") and agent.startswith("study-")
+    ):
+        submitted_at = float(pending["submitted_at"])
+        issue_no = int(pending.get("issue_number") or 0)
+        return any(
+            r.target == target
+            and (
+                (bool(job_id) and r.run_job_id == job_id)
+                or (
+                    not r.run_job_id
+                    and r.agent_id == agent
+                    and r.created >= submitted_at
+                    and (not issue_no or r.issue_number == issue_no)
+                )
+            )
+            for r in records
+        )
     return any(
         r.target == target
         and r.created >= float(pending["submitted_at"]) - 60
         and (not agent or r.agent_id == agent)
         for r in records
     )
+
+
+def _study_holds_slot(
+    record: RunRecord,
+    *,
+    root: Path | None = None,
+    compute: Compute | None = None,
+    now: float = 0.0,
+    lease_ttl_s: float = DEFAULT_LEASE_TTL_S,
+) -> bool:
+    """True while a study occupies a concurrency slot (`max_active_studies` and
+    global `max_active_attempts`). A parked open study PR waiting passively on
+    human review holds no slot; a running study, a pre-PR study, or an open
+    study PR woken under a live wake lease or sleeping on active follow-up jobs
+    or capacity DOES."""
+    if record.state == ENDED:
+        return False
+    if record.state != PARKED or not record.pr_url:
+        return True
+    stage = record.stage or {}
+    if (
+        record.experiment_job_id
+        or stage.get("phase")
+        or stage.get("afterany")
+        or stage.get("capacity_wait")
+    ):
+        return True
+    if root is not None:
+        lease = read_lease(root, record.run_id)
+        if lease is not None:
+            alive = _holder_alive(compute, lease.holder_job_id) if compute is not None else None
+            if not lease_is_stale(lease, now, lease_ttl_s, alive):
+                return True
+    return False
+
+
+def _active_global_attempts(
+    root: Path,
+    target: str,
+    records: list[RunRecord],
+    compute: Compute,
+    now: float,
+    *,
+    lease_ttl_s: float = DEFAULT_LEASE_TTL_S,
+) -> tuple[int, int]:
+    """Single source of truth for global and non-study active attempt counts.
+
+    Returns `(total_active, non_study_active)` for `target`, filtering stranded
+    `RUNNING` records identically across all lanes, counting studies iff
+    `_study_holds_slot` is true (including live wake leases), and counting live
+    unlanded pending markers.
+    """
+    from outerloop.study import STUDY_AGENT_PREFIX, is_study_record
+
+    stranded_cutoff = now - STRANDED_RUNNING_S
+    total = 0
+    non_study = 0
+    for r in records:
+        if r.target != target or r.state == ENDED:
+            continue
+        if r.state == RUNNING and max(r.updated, r.created) <= stranded_cutoff:
+            continue
+        if is_study_record(r):
+            if _study_holds_slot(r, root=root, compute=compute, now=now, lease_ttl_s=lease_ttl_s):
+                total += 1
+        else:
+            total += 1
+            non_study += 1
+    for agent, pending in list_pendings(root, target):
+        marker_agent = str(pending.get("agent_id") or agent)
+        if _pending_landed(pending, records, target, agent_fallback=agent):
+            continue
+        alive = _holder_alive(compute, str(pending.get("job_id", "")))
+        expired = now - float(pending.get("submitted_at", 0.0)) > PENDING_TTL_S
+        if alive is True or (not expired and alive is not False):
+            total += 1
+            if not (
+                marker_agent.startswith(STUDY_AGENT_PREFIX)
+                or str(pending.get("benchmark", "")).startswith("study:")
+            ):
+                non_study += 1
+    return total, non_study
 
 
 def _attempt_width(contract: Any) -> int:
@@ -2989,24 +3288,29 @@ def service_self_initiated(
         # sets every width to zero)
         operator = read_limits(root)
         operator_slots = operator.slot_list(spec.target)
-        width = minimum(
-            _attempt_width(contract), operator.value(spec.target, "max_active_attempts")
-        )
+        operator_cap = operator.value(spec.target, "max_active_attempts")
+        width = minimum(_attempt_width(contract), operator_cap)
         assert width is not None
         # WIDTH: every live pending marker occupies a slot; landed ones
         # clear; dead ones become per-benchmark tombstones and free theirs.
+        from outerloop.study import STUDY_AGENT_PREFIX, is_study_record
+
         occupied: set[str] = set()
         live_pendings: list[tuple[str, float]] = []
         nonslot_busy = False
         for agent, pending in list_pendings(root, spec.target):
             marker_agent = "" if not pending.get("agent_id") else agent
             submitted_at = float(pending["submitted_at"])
+            landed = _pending_landed(pending, records, spec.target, agent_fallback=agent)
+            expired = now - submitted_at > PENDING_TTL_S
+            if marker_agent.startswith(STUDY_AGENT_PREFIX) or str(
+                pending.get("benchmark", "")
+            ).startswith("study:"):
+                continue  # studies stay out of climb slots, nonslot_busy, and weekly cap
             # A slotted marker lands only when ITS OWN record appears —
             # matching on target+time alone would let a sibling slot's
             # record clear a still-live marker (terra #173). A legacy
             # marker names no slot, so it keeps the lax match.
-            landed = _pending_landed(pending, records, spec.target)
-            expired = now - submitted_at > PENDING_TTL_S
             if landed:
                 clear_pending(root, spec.target, marker_agent)
             elif (alive := _holder_alive(compute, str(pending.get("job_id", "")))) is True or (
@@ -3030,12 +3334,13 @@ def service_self_initiated(
                 clear_pending(root, spec.target, marker_agent)
         stranded_cutoff = now - STRANDED_RUNNING_S
         for r in records:
-            if r.target == spec.target and r.state != ENDED:
-                if r.state == RUNNING and max(r.updated, r.created) <= stranded_cutoff:
-                    continue  # stranded: pick ignores it, so must occupancy
-                occupied.add(r.agent_id)
-                if not _SLOT_AGENT_RE.fullmatch(r.agent_id):
-                    nonslot_busy = True
+            if r.target != spec.target or r.state == ENDED or is_study_record(r):
+                continue
+            if r.state == RUNNING and max(r.updated, r.created) <= stranded_cutoff:
+                continue  # stranded: pick ignores it, so must occupancy
+            occupied.add(r.agent_id)
+            if not _SLOT_AGENT_RE.fullmatch(r.agent_id):
+                nonslot_busy = True
         if nonslot_busy:
             # steward and intake keep their pre-width one-run-per-target
             # exclusivity: width applies AMONG self-initiated slots, it
@@ -3043,6 +3348,10 @@ def service_self_initiated(
             return None
         if len(occupied) >= width:
             return None
+        if operator_cap is not None:
+            total_active, _ = _active_global_attempts(root, spec.target, records, compute, now)
+            if total_active >= operator_cap:
+                return None
         slot_agent = _free_agent_slot(occupied, width, operator_slots)
         while slot_agent is not None and _claim_author_error(spec, slot_agent, author_errors):
             occupied.add(slot_agent)
@@ -3159,11 +3468,28 @@ def service_steward(
         # must not fly alongside a solver climb or another stewardship.
         if records is None:
             records = list_runs(root)
+        live_pending_issues: set[int] = set()
+        for _, pending in list_pendings(root, target):
+            submitted_at = float(pending.get("submitted_at", 0.0))
+            landed = _pending_landed(pending, records, target)
+            expired = now - submitted_at > PENDING_TTL_S
+            alive = _holder_alive(compute, str(pending.get("job_id", "")))
+            if not landed and (alive is True or (not expired and alive is not False)):
+                issue_no = int(pending.get("issue_number") or 0)
+                if issue_no:
+                    live_pending_issues.add(issue_no)
         # reconcile first: killed jobs never post their own release — and
         # BEFORE the outage pause below, because a claim orphaned by the
         # very session the outage killed must not stay held all cooldown
         # (reconciliation is model-free bookkeeping; only spawning pauses)
-        release_orphaned_claims(github, target, records, now, bot_login=spec.bot_login)
+        release_orphaned_claims(
+            github,
+            target,
+            records,
+            now,
+            bot_login=spec.bot_login,
+            live_pending_issues=live_pending_issues,
+        )
         paused = outage_active(root, now, role="steward")
         if paused:
             log.info("steward lane paused (api outage: %s)", paused)
@@ -3204,12 +3530,12 @@ def service_steward(
             return None
         if dry_run:
             return (f"steward-issue-{task.number}", "dry-run")
-        from outerloop.intake import CLAIM_MARKER, issue_hypothesis
+        from outerloop.intake import CLAIM_MARKER, issue_hypothesis, lane_marker
 
         github.comment(
             target,
             task.number,
-            f"{CLAIM_MARKER}\nClaimed by the steward for benchmark "
+            f"{CLAIM_MARKER}\n{lane_marker('steward')}\nClaimed by the steward for benchmark "
             f"`{task.benchmark}`; a run is queued and a report will follow here.",
         )
         import base64 as _b64
@@ -3267,11 +3593,261 @@ def service_steward(
                     f"a later tick will retry this work order.",
                 )
             raise
-        write_pending(root, target, f"steward:{task.benchmark}", job_id, now)
+        write_pending(
+            root, target, f"steward:{task.benchmark}", job_id, now, issue_number=task.number
+        )
         log.info("steward issue #%s claimed for job %s", task.number, job_id)
         return (f"steward-issue-{task.number}", job_id)
     except Exception as exc:  # the steward lane must not break the tick
         log.warning("steward pass failed: %s", exc)
+        return None
+
+
+def service_study(
+    root: Path,
+    github: Any,
+    compute: Compute,
+    spec: ServiceSpec,
+    now: float,
+    contract: Any,
+    dry_run: bool = False,
+    records: list[RunRecord] | None = None,
+    author_errors: set[str] | None = None,
+) -> tuple[str, str] | None:
+    """The study lane: claim at most ONE labeled study work-order issue per tick
+    and submit a study job when `contract.study` is configured, respecting
+    `contract.study.budgets.max_active_studies`, study's `runs_per_week`, and
+    global operator limits."""
+    from outerloop.study import (
+        STUDY_AGENT_PREFIX,
+        is_study_record,
+        pick_study_issue,
+        release_orphaned_study_claims,
+        study_runs_per_week,
+    )
+
+    author_errors = author_errors if author_errors is not None else set()
+    target = spec.target
+    if not target or getattr(contract, "study", None) is None:
+        return None
+    study_cfg = contract.study
+    operator = read_limits(root)
+    global_cap = operator.value(target, "max_active_attempts")
+    if global_cap == 0:
+        return None
+    try:
+        if records is None:
+            records = list_runs(root)
+
+        occupied_study: set[str] = set()
+        active_studies = 0
+        live_pending_issues: set[int] = set()
+        week_ago = now - 7 * 24 * 3600
+        queued_study_week = 0
+        for agent, pending in list_pendings(root, target):
+            marker_agent = str(pending.get("agent_id") or agent)
+            is_study_pending = str(pending.get("benchmark", "")).startswith("study:") or (
+                not pending.get("benchmark") and marker_agent.startswith(STUDY_AGENT_PREFIX)
+            )
+            submitted_at = float(pending.get("submitted_at", 0.0))
+            landed = _pending_landed(pending, records, target, agent_fallback=agent)
+            expired = now - submitted_at > PENDING_TTL_S
+            alive = _holder_alive(compute, str(pending.get("job_id", "")))
+            if landed:
+                if is_study_pending:
+                    clear_pending(root, target, marker_agent)
+                continue
+            if alive is True or (not expired and alive is not False):
+                issue_no = int(pending.get("issue_number") or 0)
+                if issue_no:
+                    live_pending_issues.add(issue_no)
+                if is_study_pending:
+                    active_studies += 1
+                    occupied_study.add(marker_agent)
+                    if submitted_at >= week_ago:
+                        queued_study_week += 1
+            elif is_study_pending:
+                clear_pending(root, target, marker_agent)
+
+        release_orphaned_study_claims(
+            github,
+            target,
+            records,
+            now,
+            contract,
+            bot_login=spec.bot_login,
+            live_pending_issues=live_pending_issues,
+        )
+        paused = outage_active(root, now, role="solver")
+        if paused:
+            log.info("study lane paused (api outage: %s)", paused)
+            return None
+
+        stranded_cutoff = now - STRANDED_RUNNING_S
+        study_week_used = queued_study_week
+        for r in records:
+            if r.target != target:
+                continue
+            if is_study_record(r) and r.created >= week_ago:
+                study_week_used += 1
+            if r.state == ENDED:
+                continue
+            if r.state == RUNNING and max(r.updated, r.created) <= stranded_cutoff:
+                continue
+            if is_study_record(r) and _study_holds_slot(r, root=root, compute=compute, now=now):
+                active_studies += 1
+                occupied_study.add(r.agent_id)
+
+        if study_week_used >= study_runs_per_week(contract):
+            return None
+        max_studies = int(study_cfg.budgets.max_active_studies)
+        if active_studies >= max_studies:
+            return None
+        if global_cap is not None:
+            total_active, _ = _active_global_attempts(root, target, records, compute, now)
+            if total_active >= global_cap:
+                return None
+
+        if int(getattr(study_cfg.budgets, "nodes", 1) or 1) > 1 and (
+            spec.image or getattr(contract, "environment", None) is not None or not spec.has_lanes
+        ):
+            where = "contained (a container image is set)" if spec.has_lanes else "on local compute"
+            log.error(
+                "study not launched: contract.study asks for %d nodes but this deployment "
+                "runs %s; multi-node jobs need an uncontained Slurm deployment "
+                "(OUTERLOOP_UNCONTAINED=1)",
+                study_cfg.budgets.nodes,
+                where,
+            )
+            return None
+
+        if (
+            study_cfg.budgets.gpus > 0
+            and spec.has_lanes
+            and not spec.gpu_partition
+            and target not in spec.gpu_lanes
+        ):
+            log.error(
+                "study not launched: contract.study asks for %d GPU(s) but no GPU lane "
+                "is configured (set OUTERLOOP_GPU_PARTITION)",
+                study_cfg.budgets.gpus,
+            )
+            return None
+
+        slot = next(
+            (
+                f"{STUDY_AGENT_PREFIX}{i:02d}"
+                for i in range(1, max_studies + 1)
+                if f"{STUDY_AGENT_PREFIX}{i:02d}" not in occupied_study
+            ),
+            None,
+        )
+        while slot is not None and _claim_author_error(spec, slot, author_errors):
+            occupied_study.add(slot)
+            slot = next(
+                (
+                    f"{STUDY_AGENT_PREFIX}{i:02d}"
+                    for i in range(1, max_studies + 1)
+                    if f"{STUDY_AGENT_PREFIX}{i:02d}" not in occupied_study
+                ),
+                None,
+            )
+        if slot is None:
+            return None
+
+        task = pick_study_issue(github, target, contract, spec.bot_login)
+        if task is None:
+            return None
+
+        if dry_run:
+            return (f"study-issue-{task.number}", "dry-run")
+
+        from outerloop.intake import CLAIM_MARKER, lane_marker
+
+        github.comment(
+            target,
+            task.number,
+            f"{CLAIM_MARKER}\n{lane_marker('study')}\nClaimed by the study lane "
+            f"(`{slot}`, slug `{task.study_slug}`); a run is queued and a report will follow here.",
+        )
+        import base64 as _b64
+
+        order_text = f"{task.title}\n\n{task.body}".strip()
+        work_order_b64 = _b64.b64encode(order_text.encode()).decode()
+        study_limits = _selected_author_limits(spec, slot, study_cfg.budgets) or effective_limits(
+            study_cfg.budgets
+        )
+        job_minutes = min(study_limits.attempt_job_minutes, spec.max_job_minutes)
+        argv = [
+            *_interpreter(spec.home),
+            "-m",
+            "outerloop.study",
+            "--target",
+            target,
+            "--run-root",
+            str(spec.run_root),
+            "--agent-id",
+            slot,
+            "--study-slug",
+            task.study_slug,
+            *_containment(spec.image),
+            "--issue",
+            str(task.number),
+            "--work-order-b64",
+            work_order_b64,
+            "--account",
+            spec.account,
+            "--partition",
+            spec.partition,
+            "--gpu-partition",
+            spec.gpu_partition,
+            "--gpu-account",
+            spec.gpu_account,
+            *_climb_limit_argv(study_limits, job_minutes),
+            *_climb_author_argv(spec, slot, study_limits),
+        ]
+        if spec.pat_file:
+            argv += ["--pat-file", spec.pat_file]
+        try:
+            job_id = submit(
+                root,
+                target,
+                compute,
+                JobSpec(
+                    job_name=f"study-issue-{task.number}",
+                    account=spec.account,
+                    qos=spec.qos,
+                    partition=spec.job_partition or spec.partition,
+                    time_minutes=job_minutes,
+                    command=_flight_command(spec.home, f"study-issue-{task.number}", now, argv),
+                    cpus=4,
+                    mem="8G",
+                ),
+            )
+        except Exception:
+            from outerloop.intake import RELEASE_MARKER
+
+            with contextlib.suppress(Exception):
+                github.comment(
+                    target,
+                    task.number,
+                    f"{RELEASE_MARKER}\nSubmission failed; claim released — "
+                    "a later tick will retry this study work order.",
+                )
+            raise
+        write_pending(
+            root,
+            target,
+            f"study:{task.study_slug}",
+            job_id,
+            now,
+            agent=slot,
+            issue_number=task.number,
+        )
+        log.info("study issue #%s claimed for job %s (%s)", task.number, job_id, slot)
+        return (f"study-issue-{task.number}", job_id)
+    except Exception as exc:
+        log.warning("study pass failed: %s", exc)
         return None
 
 
@@ -3312,15 +3888,10 @@ def service_intake(
         if operator_width is not None:
             if records is None:
                 records = list_runs(root)
-            active_attempts = sum(r.target == target and r.state != ENDED for r in records)
-            for _, pending in list_pendings(root, target):
-                if _pending_landed(pending, records, target):
-                    continue
-                alive = _holder_alive(compute, str(pending.get("job_id", "")))
-                expired = now - float(pending["submitted_at"]) > PENDING_TTL_S
-                if alive is True or (not expired and alive is not False):
-                    active_attempts += 1
-            if active_attempts >= min(operator_width, _attempt_width(contract)):
+            total_active, non_study_active = _active_global_attempts(
+                root, target, records, compute, now
+            )
+            if total_active >= operator_width or non_study_active >= _attempt_width(contract):
                 return None
         limits = limits if limits is not None else effective_limits(contract.budgets)
         task = pick_issue(github, target, contract, spec.bot_login)
@@ -3456,7 +4027,9 @@ class JobWakeDispatcher:
 
     def dispatch(self, record: RunRecord, reason: str) -> str:
         from outerloop.rebind import requested
+        from outerloop.study import is_study_record
 
+        is_study = is_study_record(record)
         rebinding = requested(self.spec.run_root, record.run_id)
         argv = [
             *_interpreter(self.spec.home),
@@ -3477,7 +4050,7 @@ class JobWakeDispatcher:
             self.spec.gpu_account,
             # the wake runs the SAME verification panel as the fresh climb, so a
             # dispatched improvement is verified before it is published.
-            *_climb_panel_argv(self.spec),
+            *([] if is_study else _climb_panel_argv(self.spec)),
             # session budget for the depth-axis REVISION (a blocking panel
             # finding wakes the author to revise).
             *(
@@ -3488,7 +4061,7 @@ class JobWakeDispatcher:
         ]
         panel_skip = (
             _panel_preflight_error(self.spec, record=record)
-            if self.spec.panel.strip() and not rebinding
+            if not is_study and self.spec.panel.strip() and not rebinding
             else ""
         )
         if panel_skip:
@@ -3910,7 +4483,7 @@ def main() -> int:
         mark_tick_complete(args.root, report, time.time())
         log.info(
             "tick done: paused=%s coalesced=%s swept=%d woken=%d deferred=%d reaped=%d stuck=%d "
-            "impl_ended=%s review_ended=%s intake=%s self_initiated=%s steward=%s "
+            "impl_ended=%s review_ended=%s intake=%s self_initiated=%s steward=%s study=%s "
             "disk=%s launch_blocked=%s shed=%d",
             report.paused,
             report.coalesced,
@@ -3924,6 +4497,7 @@ def main() -> int:
             report.intake,
             report.self_initiated,
             report.steward,
+            report.study,
             report.disk or "ok",
             report.launch_blocked,
             len(report.shed),
