@@ -2893,3 +2893,246 @@ def test_pick_study_issue_skips_steward_labeled_issues(tmp_path: Path) -> None:
     forge = FakeStudyForge(bare=tmp_path, issues=[dual_labeled, study_only])
     picked = pick_study_issue(forge, "owner/repo", c, BOT)
     assert picked is not None and picked.number == 96
+
+
+def test_study_verify_runs_in_clean_candidate_checkout_without_gitignored_files(
+    tmp_path: Path,
+) -> None:
+    bare = _seed_study_repo(tmp_path)
+    # Add .gitignore ignoring reports/local_only.txt
+    w = tmp_path / "add-ignore"
+    subprocess.run(["git", "clone", "-q", str(bare), str(w)], check=True)
+    (w / ".gitignore").write_text("reports/local_only.txt\n")
+    _git(w, "-c", "user.name=t", "-c", "user.email=t@t", "add", ".gitignore")
+    _git(w, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "add gitignore")
+    _git(w, "push", "-q", "origin", "main")
+
+    seen_dirs: list[Path] = []
+
+    class _FileCheckEvaluator:
+        def __init__(self, required_rel: str) -> None:
+            self.required_rel = required_rel
+
+        def check(self, workspace: Path, command: str) -> None:
+            seen_dirs.append(workspace)
+            if not (workspace / self.required_rel).is_file():
+                raise EvalError(f"missing {self.required_rel}")
+
+    forge = FakeStudyForge(bare=bare)
+    run_root = tmp_path / "runs-root"
+
+    # 1. File exists ONLY in agent workspace (.gitignored -> absent from sealed candidate_sha)
+    out_fail = live_study(
+        config=StudyRunConfig(target="owner/repo", bot_login=BOT, study_slug="ign"),
+        run_root=run_root,
+        run_id="study-ign-fail",
+        harness=FakeStudyHarness(
+            edits={
+                "reports/ign/README.md": "# Report\n",
+                "reports/ign/tables.md": "| a | 1 |\n",
+                "reports/README.md": "# Studies\n| ign | ok |\n",
+                "reports/local_only.txt": "present only in dirty workspace\n",
+            }
+        ),
+        evaluator=_FileCheckEvaluator("reports/local_only.txt"),
+        github=forge,  # type: ignore[arg-type]
+        bot_auth=None,
+        now=1000.0,
+    )
+    assert out_fail.outcome == "study-gate-failed"
+    assert forge.pulls == []
+    # Confirmed the evaluator ran in a clean detached worktree, NOT the agent workspace
+    assert seen_dirs and seen_dirs[-1] != (run_root / "runs" / "study-ign-fail" / "ws")
+
+    # 2. Tracked file in sealed candidate_sha passes verification in the clean checkout
+    out_ok = live_study(
+        config=StudyRunConfig(target="owner/repo", bot_login=BOT, study_slug="trk"),
+        run_root=run_root,
+        run_id="study-trk-ok",
+        harness=FakeStudyHarness(
+            edits={
+                "reports/trk/README.md": "# Report\n",
+                "reports/trk/tables.md": "| a | 1 |\n",
+                "reports/README.md": "# Studies\n| trk | ok |\n",
+                "reports/tracked_ok.txt": "committed in candidate\n",
+            }
+        ),
+        evaluator=_FileCheckEvaluator("reports/tracked_ok.txt"),
+        github=forge,  # type: ignore[arg-type]
+        bot_auth=None,
+        now=1001.0,
+    )
+    assert out_ok.outcome == "studied"
+    assert len(forge.pulls) == 1
+    assert seen_dirs[-1] != (run_root / "runs" / "study-trk-ok" / "ws")
+
+
+def test_ordinary_climb_with_study_agent_id_is_not_classified_as_study(tmp_path: Path) -> None:
+    from outerloop.orchestrator import RunConfig
+    from outerloop.study import is_study_record
+
+    # Ordinary climb carrying agent_id="study-01" MUST NOT be classified as a study
+    climb_rec = RunRecord(
+        run_id="my-bench-20261221-study-01",
+        target="owner/repo",
+        task_title="my-bench",
+        state=PARKED,
+        benchmark="my-bench",
+        agent_id="study-01",
+    )
+    assert is_study_record(climb_rec) is False
+    assert (
+        RunConfig(target="owner/repo", benchmark="my-bench", agent_id="study-01").branch_prefix
+        == "feat/auto/study-01"
+    )
+    assert (
+        RunConfig(target="owner/repo", benchmark="", agent_id="study-01").branch_prefix
+        == "feat/study/study-01"
+    )
+
+    # Real study record (including after PR open / _clear_stage) stays classified as study
+    bare = _seed_study_repo(tmp_path)
+    forge = FakeStudyForge(bare=bare)
+    run_root = tmp_path / "runs-root"
+    out = live_study(
+        config=StudyRunConfig(target="owner/repo", bot_login=BOT, study_slug="id-chk"),
+        run_root=run_root,
+        run_id="study-id-chk-1",
+        harness=FakeStudyHarness(
+            edits={
+                "reports/id-chk/README.md": "# Report\n",
+                "reports/id-chk/tables.md": "| a | 1 |\n",
+                "reports/README.md": "# Studies\n| id-chk | ok |\n",
+            }
+        ),
+        evaluator=FakeStudyEvaluator(),
+        github=forge,  # type: ignore[arg-type]
+        bot_auth=None,
+        now=1000.0,
+    )
+    assert out.outcome == "studied"
+    saved = load_record(run_root, "study-id-chk-1")
+    assert saved.state == PARKED and saved.pr_url
+    assert saved.stage.get("role") == "study"
+    assert is_study_record(saved) is True
+
+
+def test_sweep_reserves_study_and_global_capacity_before_waking_parked_study_pr(
+    tmp_path: Path,
+) -> None:
+    # Configure max_active_studies: 1
+    contract_one = STUDY_CONTRACT.replace("max_active_studies: 2", "max_active_studies: 1")
+    bare = _seed_study_repo(tmp_path, contract_text=contract_one)
+    forge = FakeStudyForge(bare=bare)
+    run_root = tmp_path / "runs-root"
+
+    out = live_study(
+        config=StudyRunConfig(target="owner/repo", bot_login=BOT, study_slug="pr-cap"),
+        run_root=run_root,
+        run_id="study-pr-cap-1",
+        harness=FakeStudyHarness(
+            edits={
+                "reports/pr-cap/README.md": "# Report\n",
+                "reports/pr-cap/tables.md": "| a | 1 |\n",
+                "reports/README.md": "# Studies\n| pr-cap | ok |\n",
+            }
+        ),
+        evaluator=FakeStudyEvaluator(),
+        github=forge,  # type: ignore[arg-type]
+        bot_auth=None,
+        now=1000.0,
+    )
+    assert out.outcome == "studied"
+
+    # Occupy the 1/1 study slot with another active RUNNING study
+    active_study = RunRecord(
+        run_id="study-active-2",
+        target="owner/repo",
+        task_title="study: active-2",
+        state=RUNNING,
+        agent_id="study-01",
+        created=1500.0,
+        updated=1500.0,
+        stage={"role": "study", "study_slug": "active-2"},
+    )
+    save_record(run_root, active_study, 1500.0)
+
+    # Human posts a review comment on PR #1
+    forge.pr_comments[1] = [
+        {
+            "id": 501,
+            "body": "Please add a sensitivity table.",
+            "user": {"login": "alice"},
+            "author_association": "OWNER",
+            "created_at": "2026-01-01T00:10:00Z",
+        }
+    ]
+
+    woken_calls: list[tuple[str, str]] = []
+
+    class _RecorderDispatcher:
+        def dispatch(self, record: RunRecord, reason: str) -> str:
+            woken_calls.append((record.run_id, reason))
+            return "job-wake-1"
+
+    # Sweep 1: study slot is full (1/1) -> parked study PR must be DEFERRED, NOT woken!
+    rep1 = sweep(
+        run_root,
+        _FakeCompute(),  # type: ignore[arg-type]
+        _RecorderDispatcher(),
+        now=1600.0,
+        github=forge,
+        bot_login=BOT,
+    )
+    assert woken_calls == []
+    assert rep1.woken == ()
+    assert "study-pr-cap-1" in rep1.deferred
+
+    # End the active study (freeing the study slot), but block via global max_active_attempts=1
+    # occupied by an active climb!
+    save_record(
+        run_root,
+        RunRecord(**{**active_study.__dict__, "state": ENDED, "ending": ABORTED}),
+        1650.0,
+    )
+    (run_root / "limits.toml").write_text('[targets."owner/repo"]\nmax_active_attempts = 1\n')
+    active_climb = RunRecord(
+        run_id="climb-active-1",
+        target="owner/repo",
+        task_title="my-bench",
+        state=RUNNING,
+        benchmark="my-bench",
+        agent_id="agent-01",
+        created=1650.0,
+        updated=1650.0,
+    )
+    save_record(run_root, active_climb, 1650.0)
+
+    # Sweep 2: study slot is free, but global max_active_attempts=1 is full -> still DEFERRED!
+    rep2 = sweep(
+        run_root,
+        _FakeCompute(),  # type: ignore[arg-type]
+        _RecorderDispatcher(),
+        now=1700.0,
+        github=forge,
+        bot_login=BOT,
+    )
+    assert woken_calls == []
+    assert "study-pr-cap-1" in rep2.deferred
+
+    # End the active climb -> both study slot and global cap are free -> study PR WAKES!
+    save_record(
+        run_root,
+        RunRecord(**{**active_climb.__dict__, "state": ENDED, "ending": ABORTED}),
+        1750.0,
+    )
+    rep3 = sweep(
+        run_root,
+        _FakeCompute(),  # type: ignore[arg-type]
+        _RecorderDispatcher(),
+        now=1800.0,
+        github=forge,
+        bot_login=BOT,
+    )
+    assert ("study-pr-cap-1", "inbox") in rep3.woken
+    assert woken_calls == [("study-pr-cap-1", "inbox messages")]

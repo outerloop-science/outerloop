@@ -519,7 +519,7 @@ class RunConfig:
         import re
 
         if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", self.agent_id or ""):
-            if self.agent_id.startswith("study-"):
+            if not self.benchmark and self.agent_id.startswith("study-"):
                 return f"feat/study/{self.agent_id}"
             return f"feat/auto/{self.agent_id}"
         return "feat/auto/agent-01"

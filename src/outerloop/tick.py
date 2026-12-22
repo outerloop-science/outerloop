@@ -1186,6 +1186,8 @@ def sweep(
     attempt counters, no dispatch.
     """
     woken: list[tuple[str, str]] = []
+    woken_study_ids: set[str] = set()
+    study_cap_cache: dict[str, int] = {}
     deferred: list[str] = []
     reaped: list[str] = []
     stuck: list[str] = []
@@ -1312,6 +1314,8 @@ def sweep(
                 stuck,
                 github,
                 bot_login,
+                woken_study_ids=woken_study_ids,
+                study_cap_cache=study_cap_cache,
             )
         except Exception as exc:
             log.warning("sweep failed on %s: %s: %s", record.run_id, type(exc).__name__, exc)
@@ -1775,6 +1779,127 @@ def _poll_targets(record: RunRecord) -> list[str]:
     return [t for t in afterany.split(":")[1:] if t]
 
 
+def _study_max_active(
+    root: Path,
+    record: RunRecord,
+    github: Any,
+    cache: dict[str, int],
+) -> int:
+    """Resolve `contract.study.budgets.max_active_studies` for `record.target`."""
+    if record.target in cache:
+        return cache[record.target]
+    from outerloop.contract import StudyBudgets, load_contract
+
+    raw: str | None = None
+    if github is not None:
+        try:
+            branch = str((record.stage or {}).get("base_branch") or "")
+            if not branch:
+                branch = github.default_branch(record.target)
+            raw = _contract_text(github, record.target, branch)
+        except Exception:
+            raw = None
+    if raw is None:
+        ws_path = run_dir(root, record.run_id) / "ws"
+        if ws_path.is_dir():
+            try:
+                from outerloop.github import Workspace, contract_at
+
+                base_sha = str((record.stage or {}).get("base_sha") or "HEAD")
+                raw = contract_at(Workspace(root=ws_path), base_sha)
+            except Exception:
+                raw = None
+    cap = StudyBudgets().max_active_studies
+    if raw is not None:
+        try:
+            contract = load_contract(raw, record.target)
+            if contract.study is not None:
+                cap = int(contract.study.budgets.max_active_studies)
+        except Exception:
+            pass
+    cache[record.target] = cap
+    return cap
+
+
+def _can_wake_parked_study_pr(
+    root: Path,
+    record: RunRecord,
+    compute: Compute,
+    now: float,
+    lease_ttl_s: float,
+    github: Any,
+    woken_study_ids: set[str],
+    study_cap_cache: dict[str, int],
+) -> bool:
+    """Reserve study and global capacity before waking a passively parked study PR."""
+    from outerloop.study import STUDY_AGENT_PREFIX, is_study_record
+
+    if not is_study_record(record) or not record.pr_url:
+        return True
+    if _study_holds_slot(record, root=root, compute=compute, now=now, lease_ttl_s=lease_ttl_s):
+        return True
+
+    fresh_records = list_runs(root)
+    stranded_cutoff = now - STRANDED_RUNNING_S
+    active_studies = 0
+    for r in fresh_records:
+        if r.target != record.target or r.state == ENDED or not is_study_record(r):
+            continue
+        if r.state == RUNNING and max(r.updated, r.created) <= stranded_cutoff:
+            continue
+        if r.run_id in woken_study_ids or _study_holds_slot(
+            r, root=root, compute=compute, now=now, lease_ttl_s=lease_ttl_s
+        ):
+            active_studies += 1
+    for agent, pending in list_pendings(root, record.target):
+        marker_agent = str(pending.get("agent_id") or agent)
+        if not (
+            str(pending.get("benchmark", "")).startswith("study:")
+            or (not pending.get("benchmark") and marker_agent.startswith(STUDY_AGENT_PREFIX))
+        ):
+            continue
+        if _pending_landed(pending, fresh_records, record.target, agent_fallback=agent):
+            continue
+        alive = _holder_alive(compute, str(pending.get("job_id", "")))
+        expired = now - float(pending.get("submitted_at", 0.0)) > PENDING_TTL_S
+        if alive is True or (not expired and alive is not False):
+            active_studies += 1
+
+    max_studies = _study_max_active(root, record, github, study_cap_cache)
+    if active_studies >= max_studies:
+        log.info(
+            "sweep: study PR %s waits for a study slot (%d/%d active)",
+            record.run_id,
+            active_studies,
+            max_studies,
+        )
+        return False
+
+    global_cap = read_limits(root).value(record.target, "max_active_attempts")
+    if global_cap is not None:
+        total_active, _ = _active_global_attempts(
+            root, record.target, fresh_records, compute, now, lease_ttl_s=lease_ttl_s
+        )
+        extra_woken = sum(
+            1
+            for r in fresh_records
+            if r.target == record.target
+            and r.run_id in woken_study_ids
+            and not _study_holds_slot(
+                r, root=root, compute=compute, now=now, lease_ttl_s=lease_ttl_s
+            )
+        )
+        if total_active + extra_woken >= global_cap:
+            log.info(
+                "sweep: study PR %s waits for global attempt capacity (%d/%d active)",
+                record.run_id,
+                total_active + extra_woken,
+                global_cap,
+            )
+            return False
+    return True
+
+
 def _sweep_one(
     root: Path,
     compute: Compute,
@@ -1791,6 +1916,9 @@ def _sweep_one(
     stuck: list[str],
     github: Any = None,
     bot_login: str = "",
+    *,
+    woken_study_ids: set[str] | None = None,
+    study_cap_cache: dict[str, int] | None = None,
 ) -> None:
     # Leases first: a LIVE wake in flight owns this run — even the stuck
     # verdict must wait for it (its session may be the one that succeeds).
@@ -1880,7 +2008,18 @@ def _sweep_one(
     job_ids = _poll_targets(record)
     if not job_ids:
         if messages:
+            woken_ids = woken_study_ids if woken_study_ids is not None else set()
+            cap_cache = study_cap_cache if study_cap_cache is not None else {}
+            if not _can_wake_parked_study_pr(
+                root, record, compute, now, lease_ttl_s, github, woken_ids, cap_cache
+            ):
+                deferred.append(record.run_id)
+                return
             wake(record, "inbox messages", "inbox")
+            from outerloop.study import is_study_record
+
+            if is_study_record(record):
+                woken_ids.add(record.run_id)
             return
         # No job ids to poll. A BLIND PARK (the measurer could not read Slurm,
         # so `MeasurementPending` carried no ids) still hibernated with a
@@ -2592,7 +2731,9 @@ def _pending_landed(
     job_id = str(pending.get("job_id", ""))
     if agent.startswith("intake-"):
         return any(r.target == target and r.run_job_id == job_id for r in records)
-    if agent.startswith("study-"):
+    if str(pending.get("benchmark", "")).startswith("study:") or (
+        not pending.get("benchmark") and agent.startswith("study-")
+    ):
         submitted_at = float(pending["submitted_at"])
         issue_no = int(pending.get("issue_number") or 0)
         return any(

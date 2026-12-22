@@ -5734,7 +5734,14 @@ def live_attempt(
             for agent_name, marker in list_pendings(run_root, config.target)
             if float(marker.get("submitted_at", 0) or 0) >= week_ago
             and str(marker.get("job_id", "")) not in recorded_jobs
-            and str(marker.get("agent_id") or agent_name).startswith("study-") == is_study
+            and (
+                str(marker.get("benchmark", "")).startswith("study:")
+                or (
+                    not marker.get("benchmark")
+                    and str(marker.get("agent_id") or agent_name).startswith("study-")
+                )
+            )
+            == is_study
         )
         _budget_bench = (
             study_benchmark(contract, study_slug)
