@@ -38,6 +38,7 @@ Versions follow [SemVer](https://semver.org).
 
 ### Fixed
 
+- Wake jobs request 16G of memory instead of 4G. A study wake runs the contract's `verify_command` inside the wake job, and a PyTorch test suite there was killed for exceeding 4G, which ended the study as aborted after its report was written.
 - A lockfile the eval-cache warm could not install, such as one naming a package with no wheel, previously ran a full `uv sync` and logged the same failure every tick. The failure is now logged once and retried after a day or when the lockfile changes; the existing seed stays.
 - The session brief's weekly line now reads "Attempts left this week after this one: N" and says that this count does not limit the attempt's own launches. It read "Runs remaining this week: 0" for an attempt started at the weekly cap, and agents took that as a ban on their own launches: they planned without running anything, and each such attempt still used a weekly slot, so later attempts saw 0 as well. The count and the weekly cap are unchanged.
 - The eval-cache warm leaves out extras named in the target's `[tool.uv] conflicts`. With `--all-extras` alone, `uv sync` refused such a project on every tick, so its seed never warmed.

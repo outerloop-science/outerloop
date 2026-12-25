@@ -4110,7 +4110,9 @@ class JobWakeDispatcher:
                 command=_flight_command(self.spec.home, name, self.now, argv),
                 dependency=afterany,
                 cpus=2,
-                mem="4G",
+                # A study wake runs the contract's verify_command in this job; a
+                # PyTorch test suite needs more than 4G (two OOM kills, 2026-12-25).
+                mem="16G",
             ),
         )
 
