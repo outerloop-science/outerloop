@@ -176,7 +176,7 @@ def tool_call_counts(run_dir: Path) -> dict[str, int]:
         return {}
 
 
-def measure_values(run_dir: Path) -> list[float]:
+def measure_values(run_dir: Path) -> list[tuple[float, ...]]:
     """The run's recorded measure values; an unreadable chain reads as none."""
     try:
         return measured_from_events(read_trajectory(run_dir))

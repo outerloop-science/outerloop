@@ -6,32 +6,39 @@ Nothing here records events or changes a gate or publish decision.
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 
 # A number not embedded in a word or identifier, not part of a "#123" reference.
 _NUMBER = re.compile(r"(?<![#\w.])(-?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?)")
-# The numbers named as seeds: "seed 8271", "seed=8271", "seeds 3, 4 and 5".
-_SEEDS = re.compile(r"\bseeds?\b\s*[=:]?\s*(\d+(?:\s*(?:,|and)\s*\d+)*)", re.IGNORECASE)
+# The numbers named as seeds: "seed 8271", "seed=8271", "seeds 3, 4 and 5", "seeds 3, 4, and 5".
+# A decimal after the list ("seed 3, and 0.501") is a reported value, not a seed.
+_SEEDS = re.compile(
+    r"\bseeds?\b\s*[=:]?\s*(\d+(?:\s*(?:,\s*and|,|and)\s*\d+\b(?!\.\d))*)", re.IGNORECASE
+)
 
 
-def measured_values(events: Iterable[dict]) -> list[float]:
-    """Every measure event's baseline and candidate, in event order."""
-    values: list[float] = []
+def measured_values(events: Iterable[dict]) -> list[tuple[float, ...]]:
+    """Each measure event's baseline and candidate, those it has, in event order."""
+    measured: list[tuple[float, ...]] = []
     for event in events:
         data = event.get("data")
         if event.get("type") != "measure" or not isinstance(data, dict):
             continue
-        for key in ("baseline", "candidate"):
-            value = data.get(key)
-            if isinstance(value, (int, float)) and not isinstance(value, bool):
-                values.append(float(value))
-    return values
+        values = [data.get(key) for key in ("baseline", "candidate")]
+        measured.append(
+            tuple(
+                float(value)
+                for value in values
+                if isinstance(value, (int, float)) and not isinstance(value, bool)
+            )
+        )
+    return measured
 
 
 def unmatched_numbers(
     report: str,
     metric: str,
-    measured: Iterable[float],
+    measured: Iterable[Sequence[float]],
     experiment_results: Iterable[str],
 ) -> list[str]:
     """Numbers in the report that look like metric values but match no measurement.
@@ -41,14 +48,17 @@ def unmatched_numbers(
     the two that cannot be a measured value: a seed ("seed 8271", "seeds 3,
     4") and a "#123" reference. A number matches when, rounded to the decimals
     it was written with and ignoring sign, it equals a measured value, the gap
-    between two measured values, or a number in an Experiments result cell; a
-    percentage matches the relative gap between two measured values. Returns
+    between one event's baseline and candidate, or a number in an Experiments
+    result cell; a percentage matches that pair's relative gap. Returns
     unmatched numbers in first-seen order. Report-only, so a rare false flag
     is cheaper than hiding a claim.
     """
-    values = list(measured)
-    known = values + [abs(a - b) for a in values for b in values]
-    percents = [abs(a - b) / abs(b) * 100 for a in values for b in values if b]
+    known: list[float] = []
+    percents: list[float] = []
+    for pair in measured:
+        known.extend(pair)
+        known.extend(abs(a - b) for a in pair for b in pair)
+        percents.extend(abs(a - b) / abs(b) * 100 for a in pair for b in pair if b)
     for cell in experiment_results:
         known.extend(float(m.group(1)) for m in _NUMBER.finditer(cell))
     metric_name = metric.strip().lower()
