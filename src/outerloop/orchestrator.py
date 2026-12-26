@@ -3024,7 +3024,7 @@ def pr_body(
     base_sha: str = "",
     tool_calls: dict[str, int] | None = None,
     metric: str = "",
-    measured_values: Sequence[float] | None = None,
+    measured_values: Sequence[Sequence[float]] | None = None,
 ) -> str:
     """The PR body for an improved run: the author's report, the experiments
     the run actually ran (from the launch ledger), the measured table, and

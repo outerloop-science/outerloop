@@ -1848,21 +1848,50 @@ def test_unmatched_numbers_skips_only_seeds_and_references() -> None:
         "Baseline 0.512 (see #12) in 2024, candidate 0.501 from seed 8271 at step 4. "
         "The sweep cell gave 3.28; the candidate curve peaked at 13.4."
     )
-    assert unmatched_numbers(report, "mean_tour_length", [0.5123, 0.5014], ['{"val": 3.28}']) == [
+    assert unmatched_numbers(report, "mean_tour_length", [(0.5123, 0.5014)], ['{"val": 3.28}']) == [
         "2024",
         "4",
         "13.4",
     ]
     # an integer metric on a line naming seeds is still checked
     steps = "Candidate steps_to_target with seeds 3, 4 and 5 was 1840; baseline 2176."
-    assert unmatched_numbers(steps, "steps_to_target", [2176, 1856], []) == ["1840"]
+    assert unmatched_numbers(steps, "steps_to_target", [(2176, 1856)], []) == ["1840"]
     # a reported gain is the gap between measurements, with either sign; a
     # percentage is the relative gap
     gain = "Baseline 2176, candidate 1856: a gain of 320 (delta -320), 14.7 % fewer, not 30%."
-    assert unmatched_numbers(gain, "steps_to_target", [2176, 1856], []) == ["30"]
+    assert unmatched_numbers(gain, "steps_to_target", [(2176, 1856)], []) == ["30"]
     # scientific notation and a zero gap
     sci = "Candidate loss 1.2e-3 vs baseline 1.20e-3; gap 0.0."
-    assert unmatched_numbers(sci, "loss", [0.0012, 0.0012], []) == []
+    assert unmatched_numbers(sci, "loss", [(0.0012, 0.0012)], []) == []
+
+
+def test_unmatched_numbers_skips_an_oxford_comma_seed_list() -> None:
+    from outerloop.number_check import unmatched_numbers
+
+    listed = "Candidate mean over seeds 3, 4, and 5 was 1840."
+    assert unmatched_numbers(listed, "steps_to_target", [], []) == ["1840"]
+    # a decimal after the seeds is a reported value, so it is still checked
+    decimal = "Candidate used seed 3, and 0.501 was the result."
+    assert unmatched_numbers(decimal, "loss", [], []) == ["0.501"]
+
+
+def test_unmatched_numbers_pairs_gaps_within_one_measure_event() -> None:
+    from outerloop.number_check import measured_values, unmatched_numbers
+
+    events = [
+        {"type": "measure", "data": {"baseline": 100, "candidate": 90}},
+        {"type": "measure", "data": {"baseline": 25, "candidate": 20}},
+        # a failed eval leaves one side unmeasured
+        {"type": "measure", "data": {"baseline": 60, "candidate": None}},
+    ]
+    measured = measured_values(events)
+    # each event's own values, gap and relative gap match
+    own = "Baseline 100, candidate 90: a gain of 10 (10%). Baseline 25, candidate 20: 5 (20%)."
+    assert unmatched_numbers(own, "score", measured, []) == []
+    assert unmatched_numbers("Baseline 60.", "score", measured, []) == []
+    # 80 = 100 - 20, 40 = 100 - 60 and 75% = (100 - 25) / 100 each mix two events
+    mixed = "The candidate gained 80, then 40, or 75%."
+    assert unmatched_numbers(mixed, "score", measured, []) == ["80", "40", "75"]
 
 
 def test_pr_body_number_check_is_report_only() -> None:
@@ -1875,7 +1904,9 @@ def test_pr_body_number_check_is_report_only() -> None:
         submit_report="Baseline 0.512, candidate 0.501; the curve peaked at 13.4.",
     )
     config = RunConfig(target="org/pilot", benchmark="tsp")
-    body = pr_body(result, config, (), metric="mean_tour_length", measured_values=[0.5123, 0.5014])
+    body = pr_body(
+        result, config, (), metric="mean_tour_length", measured_values=[(0.5123, 0.5014)]
+    )
     assert "## Number check" in body
     assert (
         "match no measurement recorded for this run: 13.4. "
@@ -1886,7 +1917,7 @@ def test_pr_body_number_check_is_report_only() -> None:
         config,
         (),
         metric="mean_tour_length",
-        measured_values=[0.5123, 0.5014, 13.4],
+        measured_values=[(0.5123, 0.5014), (13.4,)],
     )
     assert "## Number check" not in matched
     # the check reads the redacted text the body shows: a secret's digits never surface
@@ -1897,7 +1928,7 @@ def test_pr_body_number_check_is_report_only() -> None:
         submit_report="Baseline 0.512 with run-77814, candidate 0.501.",
     )
     redacted = pr_body(
-        leaky, config, ("run-77814",), metric="mean_tour_length", measured_values=[0.5123, 0.5014]
+        leaky, config, ("run-77814",), metric="mean_tour_length", measured_values=[(0.5123, 0.5014)]
     )
     assert "77814" not in redacted
 
